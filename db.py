@@ -1,0 +1,654 @@
+"""SQLite storage for Telegram Business connections, trust state, cold-start window, and recycle bin."""
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+LIMIT_BYOK_ONLY = -1
+
+
+class Store:
+    def __init__(self, db_path: str | Path) -> None:
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
+        self._conn = sqlite3.connect(str(self.db_path), timeout=15.0, check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+        try:
+            os.chmod(self.db_path, 0o600)
+        except OSError:
+            pass
+        self._init_schema()
+
+    def _init_schema(self) -> None:
+        with self._lock, self._conn:
+            # Prefer TRUNCATE + EXCLUSIVE so single-daemon SQLite works reliably
+            # on both native filesystems and proot/overlayfs containers (where WAL -shm mmap raises EIO).
+            self._conn.execute("PRAGMA locking_mode=EXCLUSIVE")
+            self._conn.execute("PRAGMA journal_mode=TRUNCATE")
+            self._conn.execute("PRAGMA synchronous=NORMAL")
+            self._conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS kv (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS business_connections (
+                    connection_id TEXT PRIMARY KEY,
+                    owner_user_id INTEGER NOT NULL,
+                    owner_chat_id INTEGER NOT NULL,
+                    is_enabled INTEGER NOT NULL DEFAULT 1,
+                    can_read INTEGER NOT NULL DEFAULT 0,
+                    can_delete_all INTEGER NOT NULL DEFAULT 0,
+                    rights_json TEXT NOT NULL DEFAULT '{}',
+                    updated_at INTEGER NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS peer_states (
+                    owner_user_id INTEGER NOT NULL,
+                    peer_id INTEGER NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'unknown', -- 'trusted' | 'blocked' | 'unknown'
+                    trust_reason TEXT,
+                    incoming_count INTEGER NOT NULL DEFAULT 0,
+                    pending_msg_ids_json TEXT NOT NULL DEFAULT '[]',
+                    recent_context_json TEXT NOT NULL DEFAULT '[]',
+                    profile_json TEXT,
+                    profile_cached_at INTEGER NOT NULL DEFAULT 0,
+                    updated_at INTEGER NOT NULL,
+                    PRIMARY KEY (owner_user_id, peer_id)
+                );
+
+                CREATE TABLE IF NOT EXISTS recycle_bin (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    owner_user_id INTEGER NOT NULL,
+                    connection_id TEXT NOT NULL,
+                    peer_id INTEGER NOT NULL,
+                    peer_name TEXT NOT NULL,
+                    peer_username TEXT,
+                    peer_bio TEXT,
+                    verdict TEXT NOT NULL, -- 'spam' | 'suspicious'
+                    category TEXT NOT NULL,
+                    confidence REAL NOT NULL,
+                    reason TEXT NOT NULL,
+                    deleted INTEGER NOT NULL DEFAULT 0,
+                    deleted_msg_ids_json TEXT NOT NULL DEFAULT '[]',
+                    content_summary TEXT NOT NULL,
+                    created_at INTEGER NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS allowed_users (
+                    user_id INTEGER PRIMARY KEY,
+                    display_name TEXT NOT NULL DEFAULT '',
+                    username TEXT,
+                    note TEXT NOT NULL DEFAULT '',
+                    daily_llm_limit INTEGER NOT NULL DEFAULT 80,
+                    share_admin_key INTEGER NOT NULL DEFAULT 0,
+                    added_at INTEGER NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS llm_daily_usage (
+                    owner_user_id INTEGER NOT NULL,
+                    day_key TEXT NOT NULL,
+                    calls INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (owner_user_id, day_key)
+                );
+
+                CREATE TABLE IF NOT EXISTS byok_daily_usage (
+                    owner_user_id INTEGER NOT NULL,
+                    day_key TEXT NOT NULL,
+                    calls INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (owner_user_id, day_key)
+                );
+
+                CREATE TABLE IF NOT EXISTS user_api_configs (
+                    owner_user_id INTEGER PRIMARY KEY,
+                    api_key TEXT NOT NULL,
+                    base_url TEXT NOT NULL DEFAULT '',
+                    model TEXT NOT NULL DEFAULT '',
+                    reasoning_effort TEXT NOT NULL DEFAULT '',
+                    updated_at INTEGER NOT NULL
+                );
+                """
+            )
+            cols = {
+                str(r["name"])
+                for r in self._conn.execute("PRAGMA table_info(user_api_configs)").fetchall()
+            }
+            if "reasoning_effort" not in cols:
+                self._conn.execute(
+                    "ALTER TABLE user_api_configs ADD COLUMN reasoning_effort TEXT NOT NULL DEFAULT ''"
+                )
+            au_cols = {
+                str(r["name"])
+                for r in self._conn.execute("PRAGMA table_info(allowed_users)").fetchall()
+            }
+            if "share_admin_key" not in au_cols:
+                self._conn.execute(
+                    "ALTER TABLE allowed_users ADD COLUMN share_admin_key INTEGER NOT NULL DEFAULT 0"
+                )
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()
+
+    def get_kv(self, key: str, default: str | None = None) -> str | None:
+        with self._lock:
+            row = self._conn.execute("SELECT value FROM kv WHERE key=?", (key,)).fetchone()
+            return row["value"] if row else default
+
+    def set_kv(self, key: str, value: str) -> None:
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT INTO kv(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (key, value),
+            )
+
+    def upsert_connection(
+        self,
+        connection_id: str,
+        owner_user_id: int,
+        owner_chat_id: int,
+        is_enabled: bool,
+        rights: dict[str, Any] | None,
+    ) -> None:
+        rights = rights or {}
+        can_read = 1 if rights.get("can_read_messages") else 0
+        can_delete_all = 1 if rights.get("can_delete_all_messages") else 0
+        now = int(time.time())
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO business_connections(
+                    connection_id, owner_user_id, owner_chat_id, is_enabled,
+                    can_read, can_delete_all, rights_json, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(connection_id) DO UPDATE SET
+                    owner_user_id=excluded.owner_user_id,
+                    owner_chat_id=excluded.owner_chat_id,
+                    is_enabled=excluded.is_enabled,
+                    can_read=excluded.can_read,
+                    can_delete_all=excluded.can_delete_all,
+                    rights_json=excluded.rights_json,
+                    updated_at=excluded.updated_at
+                """,
+                (
+                    connection_id,
+                    owner_user_id,
+                    owner_chat_id,
+                    1 if is_enabled else 0,
+                    can_read,
+                    can_delete_all,
+                    json.dumps(rights, ensure_ascii=False),
+                    now,
+                ),
+            )
+
+    def get_connection(self, connection_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM business_connections WHERE connection_id=?",
+                (connection_id,),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def get_active_connections(self, owner_user_id: int | None = None) -> list[dict[str, Any]]:
+        with self._lock:
+            if owner_user_id is not None:
+                rows = self._conn.execute(
+                    "SELECT * FROM business_connections WHERE owner_user_id=? ORDER BY updated_at DESC",
+                    (owner_user_id,),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM business_connections ORDER BY updated_at DESC"
+                ).fetchall()
+            return [dict(r) for r in rows]
+
+    def get_known_owner_ids(self) -> set[int]:
+        with self._lock:
+            rows = self._conn.execute("SELECT DISTINCT owner_user_id FROM business_connections").fetchall()
+            return {int(r["owner_user_id"]) for r in rows}
+
+    def get_peer(self, owner_user_id: int, peer_id: int) -> dict[str, Any]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM peer_states WHERE owner_user_id=? AND peer_id=?",
+                (owner_user_id, peer_id),
+            ).fetchone()
+            if not row:
+                return {
+                    "owner_user_id": owner_user_id,
+                    "peer_id": peer_id,
+                    "status": "unknown",
+                    "trust_reason": None,
+                    "incoming_count": 0,
+                    "pending_msg_ids": [],
+                    "recent_context": [],
+                    "profile": None,
+                    "profile_cached_at": 0,
+                }
+            d = dict(row)
+            d["pending_msg_ids"] = json.loads(d.pop("pending_msg_ids_json") or "[]")
+            d["recent_context"] = json.loads(d.pop("recent_context_json") or "[]")
+            d["profile"] = json.loads(d["profile_json"]) if d.get("profile_json") else None
+            return d
+
+    def set_peer_status(self, owner_user_id: int, peer_id: int, status: str, reason: str) -> None:
+        now = int(time.time())
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO peer_states(owner_user_id, peer_id, status, trust_reason, pending_msg_ids_json, updated_at)
+                VALUES (?, ?, ?, ?, '[]', ?)
+                ON CONFLICT(owner_user_id, peer_id) DO UPDATE SET
+                    status=excluded.status,
+                    trust_reason=excluded.trust_reason,
+                    pending_msg_ids_json=CASE WHEN excluded.status='trusted' THEN '[]' ELSE peer_states.pending_msg_ids_json END,
+                    updated_at=excluded.updated_at
+                """,
+                (owner_user_id, peer_id, status, reason, now),
+            )
+
+    def record_incoming_cold_message(
+        self,
+        owner_user_id: int,
+        peer_id: int,
+        message_id: int,
+        snippet: str,
+        max_window: int = 8,
+    ) -> dict[str, Any]:
+        now = int(time.time())
+        with self._lock, self._conn:
+            peer = self.get_peer(owner_user_id, peer_id)
+            cnt = int(peer["incoming_count"]) + 1
+            msg_ids: list[int] = list(peer["pending_msg_ids"])
+            if message_id not in msg_ids:
+                msg_ids.append(message_id)
+            msg_ids = msg_ids[-max_window:]
+            ctx: list[str] = list(peer["recent_context"])
+            if snippet:
+                ctx.append(snippet[:300])
+            ctx = ctx[-max_window:]
+            self._conn.execute(
+                """
+                INSERT INTO peer_states(
+                    owner_user_id, peer_id, status, incoming_count,
+                    pending_msg_ids_json, recent_context_json, updated_at
+                ) VALUES (?, ?, 'unknown', ?, ?, ?, ?)
+                ON CONFLICT(owner_user_id, peer_id) DO UPDATE SET
+                    incoming_count=excluded.incoming_count,
+                    pending_msg_ids_json=excluded.pending_msg_ids_json,
+                    recent_context_json=excluded.recent_context_json,
+                    updated_at=excluded.updated_at
+                """,
+                (
+                    owner_user_id,
+                    peer_id,
+                    cnt,
+                    json.dumps(msg_ids),
+                    json.dumps(ctx, ensure_ascii=False),
+                    now,
+                ),
+            )
+            return self.get_peer(owner_user_id, peer_id)
+
+    def clear_pending_msg_ids(self, owner_user_id: int, peer_id: int) -> None:
+        now = int(time.time())
+        with self._lock, self._conn:
+            self._conn.execute(
+                "UPDATE peer_states SET pending_msg_ids_json='[]', updated_at=? WHERE owner_user_id=? AND peer_id=?",
+                (now, owner_user_id, peer_id),
+            )
+
+    def cache_peer_profile(self, owner_user_id: int, peer_id: int, profile: dict[str, Any]) -> None:
+        now = int(time.time())
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO peer_states(owner_user_id, peer_id, profile_json, profile_cached_at, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(owner_user_id, peer_id) DO UPDATE SET
+                    profile_json=excluded.profile_json,
+                    profile_cached_at=excluded.profile_cached_at,
+                    updated_at=excluded.updated_at
+                """,
+                (owner_user_id, peer_id, json.dumps(profile, ensure_ascii=False), now, now),
+            )
+
+    def add_recycle_entry(
+        self,
+        owner_user_id: int,
+        connection_id: str,
+        peer_id: int,
+        peer_name: str,
+        peer_username: str | None,
+        peer_bio: str | None,
+        verdict: str,
+        category: str,
+        confidence: float,
+        reason: str,
+        deleted: bool,
+        deleted_msg_ids: list[int],
+        content_summary: str,
+    ) -> int:
+        now = int(time.time())
+        with self._lock, self._conn:
+            cur = self._conn.execute(
+                """
+                INSERT INTO recycle_bin(
+                    owner_user_id, connection_id, peer_id, peer_name, peer_username,
+                    peer_bio, verdict, category, confidence, reason, deleted,
+                    deleted_msg_ids_json, content_summary, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    owner_user_id,
+                    connection_id,
+                    peer_id,
+                    peer_name,
+                    peer_username,
+                    peer_bio,
+                    verdict,
+                    category,
+                    confidence,
+                    reason,
+                    1 if deleted else 0,
+                    json.dumps(deleted_msg_ids),
+                    content_summary[:2000],
+                    now,
+                ),
+            )
+            return int(cur.lastrowid)
+
+    def get_recycle_entry(self, entry_id: int) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM recycle_bin WHERE id=?", (entry_id,)).fetchone()
+            if not row:
+                return None
+            d = dict(row)
+            d["deleted_msg_ids"] = json.loads(d.pop("deleted_msg_ids_json") or "[]")
+            return d
+
+    def mark_recycle_deleted(self, entry_id: int, deleted_msg_ids: list[int]) -> None:
+        with self._lock, self._conn:
+            self._conn.execute(
+                "UPDATE recycle_bin SET deleted=1, deleted_msg_ids_json=? WHERE id=?",
+                (json.dumps(deleted_msg_ids), entry_id),
+            )
+
+    def list_recent_recycle(self, owner_user_id: int, limit: int = 10) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM recycle_bin WHERE owner_user_id=? ORDER BY id DESC LIMIT ?",
+                (owner_user_id, limit),
+            ).fetchall()
+            out = []
+            for r in rows:
+                d = dict(r)
+                d["deleted_msg_ids"] = json.loads(d.pop("deleted_msg_ids_json") or "[]")
+                out.append(d)
+            return out
+
+    def list_peers_by_status(self, owner_user_id: int, status: str, limit: int = 30) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT peer_id, trust_reason, profile_json, updated_at FROM peer_states WHERE owner_user_id=? AND status=? ORDER BY updated_at DESC LIMIT ?",
+                (owner_user_id, status, limit),
+            ).fetchall()
+            out = []
+            for r in rows:
+                d = dict(r)
+                d["profile"] = json.loads(d.pop("profile_json")) if d.get("profile_json") else None
+                out.append(d)
+            return out
+
+    def stats(self, owner_user_id: int) -> dict[str, int]:
+        with self._lock:
+            trusted = self._conn.execute(
+                "SELECT COUNT(*) FROM peer_states WHERE owner_user_id=? AND status='trusted'",
+                (owner_user_id,),
+            ).fetchone()[0]
+            blocked = self._conn.execute(
+                "SELECT COUNT(*) FROM peer_states WHERE owner_user_id=? AND status='blocked'",
+                (owner_user_id,),
+            ).fetchone()[0]
+            deleted = self._conn.execute(
+                "SELECT COUNT(*) FROM recycle_bin WHERE owner_user_id=? AND deleted=1",
+                (owner_user_id,),
+            ).fetchone()[0]
+            flagged = self._conn.execute(
+                "SELECT COUNT(*) FROM recycle_bin WHERE owner_user_id=? AND deleted=0",
+                (owner_user_id,),
+            ).fetchone()[0]
+            return {
+                "trusted": int(trusted),
+                "blocked": int(blocked),
+                "deleted": int(deleted),
+                "flagged": int(flagged),
+            }
+
+    def add_allowed_user(
+        self,
+        user_id: int,
+        *,
+        display_name: str = "",
+        username: str | None = None,
+        note: str = "",
+        daily_llm_limit: int = LIMIT_BYOK_ONLY,
+        share_admin_key: bool | None = None,
+    ) -> None:
+        now = int(time.time())
+        clean_un = username.lstrip("@").strip() if username else None
+        norm_limit = max(LIMIT_BYOK_ONLY, int(daily_llm_limit))
+        insert_share = 1 if share_admin_key else 0
+        with self._lock, self._conn:
+            if share_admin_key is None:
+                self._conn.execute(
+                    """
+                    INSERT INTO allowed_users(user_id, display_name, username, note, daily_llm_limit, share_admin_key, added_at)
+                    VALUES (?, ?, ?, ?, ?, 0, ?)
+                    ON CONFLICT(user_id) DO UPDATE SET
+                        display_name=CASE WHEN excluded.display_name != '' THEN excluded.display_name ELSE allowed_users.display_name END,
+                        username=CASE WHEN excluded.username IS NOT NULL AND excluded.username != '' THEN excluded.username ELSE allowed_users.username END,
+                        note=CASE WHEN excluded.note != '' THEN excluded.note ELSE allowed_users.note END,
+                        daily_llm_limit=excluded.daily_llm_limit
+                    """,
+                    (user_id, display_name.strip(), clean_un or None, note.strip(), norm_limit, now),
+                )
+            else:
+                self._conn.execute(
+                    """
+                    INSERT INTO allowed_users(user_id, display_name, username, note, daily_llm_limit, share_admin_key, added_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(user_id) DO UPDATE SET
+                        display_name=CASE WHEN excluded.display_name != '' THEN excluded.display_name ELSE allowed_users.display_name END,
+                        username=CASE WHEN excluded.username IS NOT NULL AND excluded.username != '' THEN excluded.username ELSE allowed_users.username END,
+                        note=CASE WHEN excluded.note != '' THEN excluded.note ELSE allowed_users.note END,
+                        daily_llm_limit=excluded.daily_llm_limit,
+                        share_admin_key=excluded.share_admin_key
+                    """,
+                    (user_id, display_name.strip(), clean_un or None, note.strip(), norm_limit, insert_share, now),
+                )
+
+    def update_allowed_user_profile(self, user_id: int, display_name: str, username: str | None) -> None:
+        clean_un = username.lstrip("@").strip() if username else None
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                UPDATE allowed_users
+                SET display_name=CASE WHEN ? != '' THEN ? ELSE display_name END,
+                    username=CASE WHEN ? IS NOT NULL AND ? != '' THEN ? ELSE username END
+                WHERE user_id=?
+                """,
+                (display_name.strip(), display_name.strip(), clean_un, clean_un or "", clean_un, user_id),
+            )
+
+    def set_allowed_user_limit(self, user_id: int, daily_llm_limit: int) -> bool:
+        with self._lock, self._conn:
+            cur = self._conn.execute(
+                "UPDATE allowed_users SET daily_llm_limit=? WHERE user_id=?",
+                (max(LIMIT_BYOK_ONLY, int(daily_llm_limit)), user_id),
+            )
+            return cur.rowcount > 0
+
+    def set_allowed_user_share_key(self, user_id: int, share: bool) -> bool:
+        with self._lock, self._conn:
+            cur = self._conn.execute(
+                "UPDATE allowed_users SET share_admin_key=? WHERE user_id=?",
+                (1 if share else 0, user_id),
+            )
+            return cur.rowcount > 0
+
+    def set_allowed_user_note(self, user_id: int, note: str) -> bool:
+        clean_note = " ".join(note.split()).strip()[:40]
+        with self._lock, self._conn:
+            cur = self._conn.execute(
+                "UPDATE allowed_users SET note=? WHERE user_id=?",
+                (clean_note, user_id),
+            )
+            return cur.rowcount > 0
+
+    def remove_allowed_user(self, user_id: int) -> bool:
+        with self._lock, self._conn:
+            cur = self._conn.execute("DELETE FROM allowed_users WHERE user_id=?", (user_id,))
+            return cur.rowcount > 0
+
+    def get_allowed_user(self, user_id: int) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM allowed_users WHERE user_id=?", (user_id,)).fetchone()
+            return dict(row) if row else None
+
+    def list_allowed_users(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute("SELECT * FROM allowed_users ORDER BY added_at DESC").fetchall()
+            return [dict(r) for r in rows]
+
+    def get_daily_llm_usage(self, owner_user_id: int, day_key: str) -> int:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT calls FROM llm_daily_usage WHERE owner_user_id=? AND day_key=?",
+                (owner_user_id, day_key),
+            ).fetchone()
+            return int(row["calls"]) if row else 0
+
+    def try_consume_llm_quota(self, owner_user_id: int, day_key: str, limit: int) -> tuple[bool, int]:
+        with self._lock, self._conn:
+            row = self._conn.execute(
+                "SELECT calls FROM llm_daily_usage WHERE owner_user_id=? AND day_key=?",
+                (owner_user_id, day_key),
+            ).fetchone()
+            current = int(row["calls"]) if row else 0
+            if limit < 0:
+                return False, current
+            if limit > 0 and current >= limit:
+                return False, current
+            new_calls = current + 1
+            self._conn.execute(
+                """
+                INSERT INTO llm_daily_usage(owner_user_id, day_key, calls)
+                VALUES (?, ?, 1)
+                ON CONFLICT(owner_user_id, day_key) DO UPDATE SET calls = llm_daily_usage.calls + 1
+                """,
+                (owner_user_id, day_key),
+            )
+            return True, new_calls
+
+    def set_user_api_config(
+        self,
+        owner_user_id: int,
+        api_key: str,
+        base_url: str = "",
+        model: str = "",
+        reasoning_effort: str = "",
+    ) -> None:
+        now = int(time.time())
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO user_api_configs(owner_user_id, api_key, base_url, model, reasoning_effort, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(owner_user_id) DO UPDATE SET
+                    api_key=excluded.api_key,
+                    base_url=excluded.base_url,
+                    model=excluded.model,
+                    reasoning_effort=excluded.reasoning_effort,
+                    updated_at=excluded.updated_at
+                """,
+                (
+                    owner_user_id,
+                    api_key.strip(),
+                    base_url.strip(),
+                    model.strip(),
+                    reasoning_effort.strip().lower(),
+                    now,
+                ),
+            )
+
+    def update_user_api_model(self, owner_user_id: int, model: str) -> bool:
+        now = int(time.time())
+        with self._lock, self._conn:
+            cur = self._conn.execute(
+                "UPDATE user_api_configs SET model=?, updated_at=? WHERE owner_user_id=?",
+                (model.strip(), now, owner_user_id),
+            )
+            return cur.rowcount > 0
+
+    def update_user_api_effort(self, owner_user_id: int, reasoning_effort: str) -> bool:
+        now = int(time.time())
+        with self._lock, self._conn:
+            cur = self._conn.execute(
+                "UPDATE user_api_configs SET reasoning_effort=?, updated_at=? WHERE owner_user_id=?",
+                (reasoning_effort.strip().lower(), now, owner_user_id),
+            )
+            return cur.rowcount > 0
+
+    def get_user_api_config(self, owner_user_id: int) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM user_api_configs WHERE owner_user_id=?",
+                (owner_user_id,),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def delete_user_api_config(self, owner_user_id: int) -> bool:
+        with self._lock, self._conn:
+            cur = self._conn.execute(
+                "DELETE FROM user_api_configs WHERE owner_user_id=?",
+                (owner_user_id,),
+            )
+            return cur.rowcount > 0
+
+    def list_user_api_config_ids(self) -> set[int]:
+        with self._lock:
+            rows = self._conn.execute("SELECT owner_user_id FROM user_api_configs").fetchall()
+            return {int(r["owner_user_id"]) for r in rows}
+
+    def get_daily_byok_usage(self, owner_user_id: int, day_key: str) -> int:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT calls FROM byok_daily_usage WHERE owner_user_id=? AND day_key=?",
+                (owner_user_id, day_key),
+            ).fetchone()
+            return int(row["calls"]) if row else 0
+
+    def increment_daily_byok_usage(self, owner_user_id: int, day_key: str) -> int:
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO byok_daily_usage(owner_user_id, day_key, calls)
+                VALUES (?, ?, 1)
+                ON CONFLICT(owner_user_id, day_key) DO UPDATE SET calls = byok_daily_usage.calls + 1
+                """,
+                (owner_user_id, day_key),
+            )
+            row = self._conn.execute(
+                "SELECT calls FROM byok_daily_usage WHERE owner_user_id=? AND day_key=?",
+                (owner_user_id, day_key),
+            ).fetchone()
+            return int(row["calls"]) if row else 1

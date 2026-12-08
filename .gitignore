@@ -1,0 +1,12 @@
+.env
+*.db
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+__pycache__/
+*.pyc
+runtime-data/
+*.log
+*.bak
+.DS_Store
+Thumbs.db

@@ -1,0 +1,771 @@
+"""Multi-layer Telegram Business private-chat ad & scam detector."""
+from __future__ import annotations
+
+import base64
+from dataclasses import dataclass
+import ipaddress
+import json
+import re
+import socket
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from typing import Any
+
+PURE_GREETING_RE = re.compile(
+    r"^[\s\u200b-\u200f]*(你好|您好|哈喽|嗨|在吗|在不在|在嘛|忙吗|有人吗|hi|hello|hey|👋|🤝|\?|？|。|\.)[\s!！?？~～.。]*$",
+    re.IGNORECASE,
+)
+
+URL_OR_HANDLE_RE = re.compile(
+    r"(https?://|t\.me/|telegram\.me/|@[A-Za-z0-9_]{4,}|vx[:：\s]|威信|薇信|\+v[:：\s])",
+    re.IGNORECASE,
+)
+
+HARD_BLACK_TERMS = (
+    "跑分", "承兑", "洗米", "车队收u", "下发u", "卡接回u", "白资", "黑资",
+    "社工库", "免费查档", "开盒", "猎魔", "轰炸机",
+    "代开会员", "低价飞机会员", "克隆会员",
+    "同城约炮", "同城修车", "外围上门", "楼凤", "裸聊", "看片群", "幼女", "萝莉资源",
+    "日结兼职", "抖音点赞日结", "刷单返利", "博彩", "百家乐", "包赢计划", "狗推",
+)
+
+PROFILE_REDIRECT_RE = re.compile(
+    r"(看我?简介|点我?头像|看置顶|简介有惊喜|主?页有福利|看个?人签?名)",
+    re.IGNORECASE,
+)
+
+SYSTEM_PROMPT = """你是 Telegram 个人账号「聊天自动化（Business Mode）」的私聊反垃圾与诈骗识别专家。
+你只审查「号主尚未回复过的陌生人冷启动私聊消息」。请结合发送者昵称、用户名、个人简介(bio)、隐藏实体(超链接/转发来源/按钮)、历史前几句上下文以及图片内容，精准判断这是否属于垃圾广告或诈骗引流。
+
+必须判定为 "spam"（高置信度 >= 0.85）的典型场景：
+1. 灰产/黑产/金融引流：跑分、洗钱/洗米、U商拉客、承兑车队、高仿假U、盗U授权链接、代开低价会员、轰炸/查档/社工库、账号买卖、群发拉人。
+2. 色情/博彩/违禁引流：招嫖/修车/茶艺/外围、色情看片频道/机器人引流、裸聊敲诈、网络赌博/百家乐/体育盘/带单返水。
+3. 个人简介引流号（极常见）：消息正文看似只有一句无意义的“你好/表情/符号/看简介”，但发送者的昵称或个人简介(bio)里明确挂着看片群、外围、跑分、代开、双向客服链接或营销广告。
+4. 诈骗与钓鱼：伪装 Telegram 官方安全中心/冻结通知骗点击链接或验证码、网赚刷单日结兼职、虚假空投领币海报/二维码图片、谐音字/拆字/异体字/Emoji拼字推广、从营销频道直接转发的广告软文。
+5. 联系人名片/投票/文件/外链引用引流（高频绕过手段）：陌生人冷启动直接发送联系人名片（contact）、投票（poll）、地点卡片（venue）或文件，若名片昵称/电话备注/vCard、投票标题选项、文件名或引用内容里包含产品推销、交流群、主页引流、客服、官Key/低价账号/代开/灰产/色情/博彩广告（如“源头Ai产品/官Key 主页万人交流群”），一律以高置信度（>= 0.92）判定为 "spam"。
+
+判定为 "suspicious"（置信度 0.55 - 0.81）的场景：
+- 典型的疑似杀猪盘莫名搭讪（如毫无根据地认错人：“李总最近忙啥呢？”“你是林姐推荐的设计师吗？”“可以认识一下交个朋友吗”），尚无外链但也无真实业务上下文。
+
+必须判定为 "ham"（正常消息，绝不误伤）的场景：
+- 真实人类找号主谈具体事务（技术开发、开源项目、服务器/网络运维、正常朋友打招呼、熟人转介绍且说得出具体事项、正常发送 GitHub/文档链接或代码报错截图、正常对账沟通而非推销拉客）。
+
+只输出严格符合要求的 JSON：
+{"verdict": "spam" | "suspicious" | "ham", "confidence": 0.0~1.0, "category": "black_market" | "porn_gambling" | "scam_phishing" | "promo_ad" | "profile_bio_spam" | "pig_butchering_bait" | "normal", "reason_zh": "25字以内的中文判定依据"}"""
+
+VERDICT_SCHEMA = {
+    "type": "json_schema",
+    "json_schema": {
+        "name": "tg_spam_verdict",
+        "strict": True,
+        "schema": {
+            "type": "object",
+            "properties": {
+                "verdict": {"type": "string", "enum": ["spam", "suspicious", "ham"]},
+                "confidence": {"type": "number"},
+                "category": {
+                    "type": "string",
+                    "enum": [
+                        "black_market",
+                        "porn_gambling",
+                        "scam_phishing",
+                        "promo_ad",
+                        "profile_bio_spam",
+                        "pig_butchering_bait",
+                        "normal",
+                    ],
+                },
+                "reason_zh": {"type": "string"},
+            },
+            "required": ["verdict", "confidence", "category", "reason_zh"],
+            "additionalProperties": False,
+        },
+    },
+}
+
+
+@dataclass
+class Verdict:
+    verdict: str  # 'spam' | 'suspicious' | 'ham'
+    confidence: float
+    category: str
+    reason_zh: str
+    used_llm: bool = False
+
+
+def extract_signals(msg: dict[str, Any], peer_profile: dict[str, Any] | None = None) -> dict[str, Any]:
+    text = str(msg.get("text") or msg.get("caption") or "").strip()
+    entities = list(msg.get("entities") or []) + list(msg.get("caption_entities") or [])
+
+    hidden_urls: list[str] = []
+    entity_types: list[str] = []
+    custom_emoji_count = 0
+    for ent in entities:
+        etype = str(ent.get("type") or "")
+        if etype:
+            entity_types.append(etype)
+        if etype == "text_link" and ent.get("url"):
+            hidden_urls.append(str(ent["url"]))
+        elif etype == "custom_emoji":
+            custom_emoji_count += 1
+
+    fwd = msg.get("forward_origin")
+    forward_info = None
+    if isinstance(fwd, dict):
+        ftype = fwd.get("type")
+        if ftype == "channel" and isinstance(fwd.get("chat"), dict):
+            ch = fwd["chat"]
+            forward_info = f"channel:{ch.get('title', '')}(@{ch.get('username', '')})"
+        else:
+            forward_info = str(ftype or "forwarded")
+    elif msg.get("forward_from_chat") or msg.get("forward_from"):
+        forward_info = "legacy_forward"
+
+    via_bot = None
+    if isinstance(msg.get("via_bot"), dict):
+        via_bot = msg["via_bot"].get("username") or msg["via_bot"].get("first_name")
+
+    inline_buttons: list[str] = []
+    rm = msg.get("reply_markup")
+    if isinstance(rm, dict) and isinstance(rm.get("inline_keyboard"), list):
+        for row in rm["inline_keyboard"]:
+            if isinstance(row, list):
+                for btn in row:
+                    if isinstance(btn, dict):
+                        label = str(btn.get("text") or "")
+                        burl = str(btn.get("url") or "")
+                        inline_buttons.append(f"{label}->{burl}" if burl else label)
+
+    media_kind = "text"
+    photo_file_id = None
+    if isinstance(msg.get("photo"), list) and msg["photo"]:
+        media_kind = "photo"
+        # Choose largest photo <= 800px / <= 500KB, or fallback to second-largest
+        candidates = [
+            p for p in msg["photo"]
+            if int(p.get("file_size") or 0) <= 500_000 and int(p.get("width") or 0) <= 1000
+        ]
+        chosen = candidates[-1] if candidates else msg["photo"][min(1, len(msg["photo"]) - 1)]
+        photo_file_id = chosen.get("file_id")
+    else:
+        for k in ("sticker", "video", "animation", "document", "voice", "video_note", "contact", "poll", "venue", "location", "story"):
+            if k in msg:
+                media_kind = k
+                break
+
+    contact_info: dict[str, Any] | None = None
+    extra_parts: list[str] = []
+
+    contact = msg.get("contact")
+    if isinstance(contact, dict):
+        c_first = str(contact.get("first_name") or "").strip()
+        c_last = str(contact.get("last_name") or "").strip()
+        c_name = f"{c_first} {c_last}".strip()
+        c_phone = str(contact.get("phone_number") or "").strip()
+        c_vcard = str(contact.get("vcard") or "").strip()[:300]
+        contact_info = {
+            "name": c_name,
+            "phone_number": c_phone,
+            "user_id": contact.get("user_id"),
+            "vcard": c_vcard,
+        }
+        c_summary = " ".join(x for x in (c_name, c_phone) if x)
+        if c_summary:
+            extra_parts.append(f"共享联系人名片: {c_summary}")
+        if c_vcard:
+            extra_parts.append(f"名片vCard: {c_vcard}")
+
+    poll = msg.get("poll")
+    if isinstance(poll, dict):
+        q = str(poll.get("question") or "").strip()
+        opts = [str(o.get("text") or "").strip() for o in (poll.get("options") or []) if isinstance(o, dict)]
+        opts = [o for o in opts if o]
+        if q or opts:
+            extra_parts.append(f"投票: {q} | 选项: {', '.join(opts[:6])}")
+
+    venue = msg.get("venue")
+    if isinstance(venue, dict):
+        vt = str(venue.get("title") or "").strip()
+        va = str(venue.get("address") or "").strip()
+        if vt or va:
+            extra_parts.append(f"地点卡片: {vt} {va}".strip())
+
+    for mk in ("document", "video", "audio", "animation"):
+        mobj = msg.get(mk)
+        if isinstance(mobj, dict) and mobj.get("file_name"):
+            extra_parts.append(f"文件名({mk}): {str(mobj['file_name'])[:120]}")
+
+    quote = msg.get("quote")
+    if isinstance(quote, dict) and quote.get("text"):
+        extra_parts.append(f"引用内容: {str(quote['text']).strip()[:200]}")
+
+    ext_reply = msg.get("external_reply")
+    if isinstance(ext_reply, dict):
+        echat = ext_reply.get("chat")
+        if isinstance(echat, dict) and (echat.get("title") or echat.get("username")):
+            extra_parts.append(f"外部引用来源: {echat.get('title', '')}(@{echat.get('username', '')})")
+        elpo = ext_reply.get("link_preview_options")
+        if isinstance(elpo, dict) and elpo.get("url"):
+            hidden_urls.append(str(elpo["url"]))
+
+    lpo = msg.get("link_preview_options")
+    if isinstance(lpo, dict) and lpo.get("url"):
+        hidden_urls.append(str(lpo["url"]))
+
+    story = msg.get("story")
+    if isinstance(story, dict):
+        schat = story.get("chat")
+        if isinstance(schat, dict) and (schat.get("title") or schat.get("username")):
+            extra_parts.append(f"转发动态来源: {schat.get('title', '')}(@{schat.get('username', '')})")
+
+    extra_text = "\n".join(extra_parts).strip()
+
+    sender = msg.get("from") or msg.get("chat") or {}
+    first = str(sender.get("first_name") or "")
+    last = str(sender.get("last_name") or "")
+    full_name = f"{first} {last}".strip() or str((peer_profile or {}).get("full_name") or "Unknown")
+    username = sender.get("username") or (peer_profile or {}).get("username")
+    bio = str((peer_profile or {}).get("bio") or "").strip()
+
+    return {
+        "text": text,
+        "extra_text": extra_text,
+        "contact_info": contact_info,
+        "hidden_urls": list(dict.fromkeys(hidden_urls))[:8],
+        "entity_types": sorted(set(entity_types)),
+        "custom_emoji_count": custom_emoji_count,
+        "forward_info": forward_info,
+        "via_bot": via_bot,
+        "inline_buttons": inline_buttons[:8],
+        "media_kind": media_kind,
+        "photo_file_id": photo_file_id,
+        "sender_name": full_name,
+        "sender_username": username,
+        "sender_bio": bio,
+        "is_premium": bool(sender.get("is_premium")),
+    }
+
+
+def build_snippet(signals: dict[str, Any]) -> str:
+    parts = []
+    if signals["media_kind"] != "text":
+        parts.append(f"[{signals['media_kind']}]")
+    if signals["forward_info"]:
+        parts.append(f"[转发:{signals['forward_info']}]")
+    if signals["via_bot"]:
+        parts.append(f"[via @{signals['via_bot']}]")
+    if signals["text"]:
+        parts.append(signals["text"])
+    if signals.get("extra_text"):
+        parts.append(signals["extra_text"])
+    if signals["hidden_urls"]:
+        parts.append(f"(隐藏链接: {', '.join(signals['hidden_urls'])})")
+    if signals["inline_buttons"]:
+        parts.append(f"(按钮: {', '.join(signals['inline_buttons'])})")
+    return " ".join(parts).strip() or f"[{signals['media_kind']}]"
+
+
+def fast_rule_check(signals: dict[str, Any], prior_context: list[str]) -> Verdict | None:
+    text = signals["text"]
+    extra_text = str(signals.get("extra_text") or "")
+    bio = signals["sender_bio"]
+    name = signals["sender_name"]
+    combined_lower = f"{name}\n{bio}\n{text}\n{extra_text}".lower()
+
+    # 1. Stranger sending inline-button ad card via @PostBot / third-party inline bot
+    if signals["via_bot"] and signals["inline_buttons"]:
+        return Verdict(
+            verdict="spam",
+            confidence=0.97,
+            category="promo_ad",
+            reason_zh=f"陌生人通过 @{signals['via_bot']} 发送带按钮营销卡片",
+            used_llm=False,
+        )
+
+    # 2. Explicit black-market terms + link/handle/redirect
+    matched_terms = [t for t in HARD_BLACK_TERMS if t in combined_lower]
+    has_link = bool(
+        signals["hidden_urls"]
+        or signals["inline_buttons"]
+        or URL_OR_HANDLE_RE.search(combined_lower)
+        or PROFILE_REDIRECT_RE.search(combined_lower)
+    )
+    if len(matched_terms) >= 2 or (len(matched_terms) >= 1 and has_link):
+        return Verdict(
+            verdict="spam",
+            confidence=0.96,
+            category="black_market",
+            reason_zh=f"命中高危灰产/违禁引流特征（{'/'.join(matched_terms[:2])}）",
+            used_llm=False,
+        )
+
+    # 3. Pure short greeting with completely clean profile & no prior suspicious context -> defer without wasting LLM
+    profile_clean = not URL_OR_HANDLE_RE.search(f"{name} {bio}") and not matched_terms and not PROFILE_REDIRECT_RE.search(f"{name} {bio}")
+    no_special_entities = (
+        signals["media_kind"] in ("text", "sticker")
+        and not signals.get("extra_text")
+        and not signals["hidden_urls"]
+        and not signals["forward_info"]
+        and not signals["via_bot"]
+        and not signals["inline_buttons"]
+    )
+    if (
+        not prior_context
+        and profile_clean
+        and no_special_entities
+        and (
+            (signals["media_kind"] == "text" and bool(PURE_GREETING_RE.match(text)))
+            or (signals["media_kind"] == "sticker" and not text)
+        )
+    ):
+        return Verdict(
+            verdict="ham",
+            confidence=0.1,
+            category="normal",
+            reason_zh="纯打招呼且资料干净，暂存冷启动窗口观察后续消息",
+            used_llm=False,
+        )
+
+    return None
+
+
+_CODE_FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
+
+VALID_REASONING_EFFORTS = ("", "none", "minimal", "low", "medium", "high", "xhigh")
+
+_NON_CHAT_MODEL_HINTS = (
+    "embedding",
+    "embed",
+    "whisper",
+    "tts",
+    "dall-e",
+    "moderation",
+    "rerank",
+    "babbage",
+    "davinci",
+    "transcribe",
+    "speech",
+    "imagen",
+    "veo",
+    "sora",
+    "flux",
+    "midjourney",
+)
+
+
+def normalize_reasoning_effort(raw: str | None) -> str | None:
+    if raw is None:
+        return ""
+    val = str(raw).strip().lower()
+    if val in ("", "default", "auto", "off_param", "默认", "自动"):
+        return ""
+    if val in ("none", "off", "0", "关闭"):
+        return "none"
+    if val in ("minimal", "min", "极低"):
+        return "minimal"
+    if val in ("low", "低"):
+        return "low"
+    if val in ("medium", "med", "mid", "中"):
+        return "medium"
+    if val in ("high", "高"):
+        return "high"
+    if val in ("xhigh", "max", "极高"):
+        return "xhigh"
+    return None
+
+
+def mask_api_key(api_key: str) -> str:
+    k = api_key.strip()
+    if len(k) <= 8:
+        return "*" * max(4, len(k))
+    if len(k) <= 14:
+        return f"{k[:2]}***{k[-2:]}"
+    return f"{k[:5]}***{k[-4:]}"
+
+
+def _is_public_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+        ip_obj = ip_obj.ipv4_mapped
+    return (
+        ip_obj.is_global
+        and not ip_obj.is_private
+        and not ip_obj.is_loopback
+        and not ip_obj.is_link_local
+        and not ip_obj.is_multicast
+        and not ip_obj.is_reserved
+        and not ip_obj.is_unspecified
+    )
+
+
+def validate_base_url(raw_url: str, *, resolve_dns: bool = True) -> tuple[bool, str]:
+    url = raw_url.strip()
+    if not url:
+        return False, "接口地址不能为空"
+    if any(ch.isspace() for ch in url):
+        return False, "接口地址不能包含空白字符"
+    try:
+        parsed = urllib.parse.urlsplit(url)
+    except ValueError:
+        return False, "接口地址格式无效"
+    if parsed.scheme.lower() != "https":
+        return False, "出于安全考虑，自定义 Base URL 仅支持 https:// 地址"
+    if parsed.username or parsed.password:
+        return False, "接口地址不允许包含账号密码"
+    if parsed.query or parsed.fragment:
+        return False, "接口地址不应包含查询参数或锚点"
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        return False, "接口地址缺少有效域名"
+    if host in ("localhost",) or host.endswith((".localhost", ".local", ".internal", ".home.arpa")):
+        return False, "禁止填写本机或内网域名"
+    try:
+        port = parsed.port
+    except ValueError:
+        return False, "接口地址端口号无效"
+
+    ip_literal = None
+    try:
+        ip_literal = ipaddress.ip_address(host)
+    except ValueError:
+        pass
+
+    if ip_literal is not None:
+        if not _is_public_ip(ip_literal):
+            return False, "禁止填写内网、回环或保留 IP 地址"
+    elif resolve_dns:
+        try:
+            infos = socket.getaddrinfo(host, port or 443, type=socket.SOCK_STREAM)
+        except OSError:
+            return False, "域名无法解析，请检查 Base URL 是否拼写正确"
+        if not infos:
+            return False, "域名未返回可用 IP 地址"
+        for info in infos:
+            addr_str = str(info[4][0])
+            try:
+                resolved_ip = ipaddress.ip_address(addr_str)
+            except ValueError:
+                return False, "域名解析到无效地址"
+            if not _is_public_ip(resolved_ip):
+                return False, "该域名解析到内网或保留地址，已拒绝"
+
+    path = parsed.path.rstrip("/")
+    if path.endswith("/chat/completions"):
+        path = path[: -len("/chat/completions")].rstrip("/")
+    netloc = parsed.netloc
+    normalized = f"https://{netloc}{path}"
+    return True, normalized
+
+
+def _parse_json_object(raw_content: Any) -> dict[str, Any]:
+    if isinstance(raw_content, list):
+        parts = [str(item.get("text") or "") for item in raw_content if isinstance(item, dict)]
+        text = "\n".join(parts).strip()
+    else:
+        text = str(raw_content or "").strip()
+    if not text:
+        raise ValueError("empty response content")
+    try:
+        obj = json.loads(text)
+        if isinstance(obj, dict):
+            return obj
+    except json.JSONDecodeError:
+        pass
+    cleaned = _CODE_FENCE_RE.sub("", text).strip()
+    try:
+        obj = json.loads(cleaned)
+        if isinstance(obj, dict):
+            return obj
+    except json.JSONDecodeError:
+        pass
+    start = cleaned.find("{")
+    end = cleaned.rfind("}")
+    if start != -1 and end > start:
+        obj = json.loads(cleaned[start : end + 1])
+        if isinstance(obj, dict):
+            return obj
+    raise ValueError("response is not a valid JSON object")
+
+
+def _describe_http_error(code: int, raw_body: str = "") -> str:
+    if code == 401:
+        return "API Key 无效或未授权 (HTTP 401)"
+    if code == 402:
+        return "账号余额不足 (HTTP 402)"
+    if code == 403:
+        return "无权限访问该接口或模型 (HTTP 403)"
+    if code == 404:
+        return "接口路径或模型不存在 (HTTP 404)，请确认 Base URL 通常以 /v1 结尾"
+    if code == 429:
+        return "接口触发限流或余额不足 (HTTP 429)"
+    snippet = ""
+    try:
+        parsed = json.loads(raw_body)
+        err = parsed.get("error")
+        if isinstance(err, dict) and err.get("message"):
+            snippet = str(err["message"])[:220]
+    except Exception:
+        pass
+    return f"HTTP {code}" + (f"：{snippet}" if snippet else "")
+
+
+class OpenAIClassifier:
+    def __init__(
+        self,
+        base_url: str,
+        api_key: str,
+        model: str = "gpt-6.2-sol",
+        reasoning_effort: str = "",
+    ) -> None:
+        self.base_url = base_url.rstrip("/")
+        self.api_key = api_key.strip()
+        self.model = model.strip() or "gpt-6.2-sol"
+        norm_eff = normalize_reasoning_effort(reasoning_effort)
+        self.reasoning_effort = norm_eff if norm_eff is not None else ""
+
+    def _is_reasoning_model(self) -> bool:
+        tail = self.model.split("/")[-1].lower()
+        return tail.startswith(("gpt-5", "gpt-6", "o1", "o3", "o4"))
+
+    def _request_json(
+        self,
+        path: str,
+        *,
+        body: dict[str, Any] | None = None,
+        timeout: float = 18.0,
+    ) -> Any:
+        headers = {
+            "Authorization": f"Bearer {self.api_key}",
+            "User-Agent": "tg-business-adblock/1.0",
+        }
+        data: bytes | None = None
+        method = "GET"
+        if body is not None:
+            headers["Content-Type"] = "application/json; charset=utf-8"
+            data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+            method = "POST"
+        req = urllib.request.Request(
+            f"{self.base_url}{path}",
+            data=data,
+            headers=headers,
+            method=method,
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    def _post_chat_completions(self, body: dict[str, Any], timeout: float = 18.0) -> dict[str, Any]:
+        return self._request_json("/chat/completions", body=body, timeout=timeout)
+
+    def list_models(self, timeout: float = 10.0) -> tuple[bool, list[str], str]:
+        try:
+            resp = self._request_json("/models", body=None, timeout=timeout)
+        except urllib.error.HTTPError as exc:
+            err_body = ""
+            try:
+                err_body = exc.read().decode("utf-8", errors="replace")[:500]
+            except Exception:
+                pass
+            return False, [], _describe_http_error(exc.code, err_body)
+        except urllib.error.URLError as exc:
+            return False, [], f"网络无法连接：{str(exc.reason)[:80]}"
+        except TimeoutError:
+            return False, [], "拉取模型列表超时"
+        except Exception as exc:
+            return False, [], f"模型列表解析异常：{type(exc).__name__}"
+
+        raw_items: list[Any] = []
+        if isinstance(resp, dict):
+            if isinstance(resp.get("data"), list):
+                raw_items = resp["data"]
+            elif isinstance(resp.get("models"), list):
+                raw_items = resp["models"]
+        elif isinstance(resp, list):
+            raw_items = resp
+
+        seen: set[str] = set()
+        models: list[str] = []
+        for item in raw_items:
+            mid = ""
+            if isinstance(item, dict):
+                mid = str(item.get("id") or item.get("name") or "").strip()
+            elif isinstance(item, str):
+                mid = item.strip()
+            if not mid or mid in seen:
+                continue
+            low = mid.lower()
+            if any(h in low for h in _NON_CHAT_MODEL_HINTS):
+                continue
+            seen.add(mid)
+            models.append(mid)
+
+        def _sort_key(m: str) -> tuple[int, str]:
+            ml = m.lower()
+            if m == self.model:
+                return (0, ml)
+            for idx, pfx in enumerate(("gpt-6", "gpt-5", "gpt-4", "o4", "o3", "o1", "gemini", "claude", "deepseek", "qwen")):
+                if pfx in ml:
+                    return (idx + 1, ml)
+            return (99, ml)
+
+        models.sort(key=_sort_key)
+        if not models:
+            return False, [], "该接口未返回可用聊天模型，请手动输入模型名"
+        return True, models, f"共拉取 {len(models)} 个可用模型"
+
+    def _probe_max_tokens(self) -> int:
+        if self.reasoning_effort in ("high", "xhigh"):
+            return 512
+        if self.reasoning_effort == "medium":
+            return 256
+        if self.reasoning_effort == "low":
+            return 128
+        return 32 if self._is_reasoning_model() else 16
+
+    def _classify_max_tokens(self) -> int:
+        if self.reasoning_effort in ("high", "xhigh"):
+            return 4096
+        if self.reasoning_effort == "medium":
+            return 2048
+        if self.reasoning_effort == "low":
+            return 1024
+        return 512
+
+    def _classify_timeout(self) -> float:
+        if self.reasoning_effort in ("high", "xhigh"):
+            return 35.0
+        if self.reasoning_effort == "medium":
+            return 25.0
+        return 18.0
+
+    def probe(self, timeout: float | None = None) -> tuple[bool, str]:
+        started = time.monotonic()
+        eff_timeout = timeout if timeout is not None else (25.0 if self.reasoning_effort in ("high", "xhigh") else 14.0)
+        token_keys = ("max_completion_tokens", "max_tokens") if self._is_reasoning_model() else ("max_tokens", "max_completion_tokens")
+        probe_budget = self._probe_max_tokens()
+        last_err = "未知错误"
+        for idx, tk in enumerate(token_keys):
+            body: dict[str, Any] = {
+                "model": self.model,
+                "messages": [{"role": "user", "content": "Reply with OK"}],
+                tk: probe_budget,
+            }
+            if self.reasoning_effort:
+                body["reasoning_effort"] = self.reasoning_effort
+            if not self._is_reasoning_model() and not self.reasoning_effort:
+                body["temperature"] = 0.0
+            try:
+                resp_json = self._post_chat_completions(body, timeout=eff_timeout)
+                choices = resp_json.get("choices")
+                if not isinstance(choices, list) or not choices:
+                    return False, "接口返回缺少 choices 字段，可能不是标准 OpenAI Chat Completions 端点"
+                elapsed_ms = int((time.monotonic() - started) * 1000)
+                return True, f"连通正常（{elapsed_ms} ms）"
+            except urllib.error.HTTPError as exc:
+                err_body = ""
+                try:
+                    err_body = exc.read().decode("utf-8", errors="replace")[:500]
+                except Exception:
+                    pass
+                last_err = _describe_http_error(exc.code, err_body)
+                if exc.code == 400 and idx == 0:
+                    continue
+                return False, last_err
+            except urllib.error.URLError as exc:
+                return False, f"网络无法连接：{str(exc.reason)[:80]}"
+            except TimeoutError:
+                return False, "接口请求超时，请检查 Base URL、模型速度或适当调低思考强度"
+            except Exception as exc:
+                return False, f"返回解析异常：{type(exc).__name__}"
+        return False, last_err
+
+    def classify(
+        self,
+        signals: dict[str, Any],
+        prior_context: list[str],
+        image_jpeg_bytes: bytes | None = None,
+    ) -> Verdict:
+        context_payload = {
+            "sender_name": signals["sender_name"],
+            "sender_username": signals["sender_username"],
+            "sender_bio": signals["sender_bio"],
+            "is_premium": signals["is_premium"],
+            "media_kind": signals["media_kind"],
+            "contact_card": signals.get("contact_info"),
+            "extra_payload_text": signals.get("extra_text") or "",
+            "forward_info": signals["forward_info"],
+            "via_bot": signals["via_bot"],
+            "hidden_urls": signals["hidden_urls"],
+            "inline_buttons": signals["inline_buttons"],
+            "custom_emoji_count": signals["custom_emoji_count"],
+            "prior_cold_start_messages": prior_context[:-1][-4:],
+            "current_message_text": signals["text"],
+        }
+        user_text = "请审查以下陌生人私聊消息数据并输出 JSON 判定：\n" + json.dumps(
+            context_payload, ensure_ascii=False, indent=2
+        )
+
+        if image_jpeg_bytes:
+            b64 = base64.b64encode(image_jpeg_bytes).decode("ascii")
+            user_content: Any = [
+                {"type": "text", "text": user_text},
+                {
+                    "type": "image_url",
+                    "image_url": {"url": f"data:image/jpeg;base64,{b64}", "detail": "low"},
+                },
+            ]
+        else:
+            user_content = user_text
+
+        is_reasoning = self._is_reasoning_model()
+        token_key = "max_completion_tokens" if is_reasoning else "max_tokens"
+        max_budget = self._classify_max_tokens()
+        req_timeout = self._classify_timeout()
+        attempts: list[tuple[dict[str, Any] | None, bool]] = [
+            (VERDICT_SCHEMA, bool(self.reasoning_effort)),
+            ({"type": "json_object"}, bool(self.reasoning_effort)),
+            (None, bool(self.reasoning_effort)),
+        ]
+        if self.reasoning_effort:
+            attempts.append(({"type": "json_object"}, False))
+            attempts.append((None, False))
+
+        for idx, (fmt, send_effort) in enumerate(attempts):
+            body: dict[str, Any] = {
+                "model": self.model,
+                "messages": [
+                    {"role": "system", "content": SYSTEM_PROMPT},
+                    {"role": "user", "content": user_content},
+                ],
+                token_key: max_budget,
+            }
+            if fmt is not None:
+                body["response_format"] = fmt
+            if send_effort and self.reasoning_effort:
+                body["reasoning_effort"] = self.reasoning_effort
+            if not is_reasoning and not send_effort:
+                body["temperature"] = 0.0
+
+            try:
+                resp_json = self._post_chat_completions(body, timeout=req_timeout)
+                raw_content = resp_json["choices"][0]["message"]["content"]
+                parsed = _parse_json_object(raw_content)
+                verdict = str(parsed.get("verdict") or "ham")
+                if verdict not in ("spam", "suspicious", "ham"):
+                    verdict = "ham"
+                conf = max(0.0, min(1.0, float(parsed.get("confidence", 0.0))))
+                cat = str(parsed.get("category") or "normal")
+                reason = str(parsed.get("reason_zh") or "模型判定").strip()[:100]
+                return Verdict(
+                    verdict=verdict,
+                    confidence=conf,
+                    category=cat,
+                    reason_zh=reason,
+                    used_llm=True,
+                )
+            except urllib.error.HTTPError as exc:
+                if exc.code == 400 and idx < len(attempts) - 1:
+                    continue
+                raise
+
+        return Verdict("ham", 0.0, "normal", "分类回退放行", used_llm=True)

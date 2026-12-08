@@ -1,0 +1,1518 @@
+"""Unit tests for Telegram Business private-chat ad blocker & recycle bin."""
+from __future__ import annotations
+
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any
+
+from db import LIMIT_BYOK_ONLY, Store
+from detector import (
+    Verdict,
+    extract_signals,
+    fast_rule_check,
+    mask_api_key,
+    normalize_reasoning_effort,
+    validate_base_url,
+)
+from main import AdBlockService
+
+
+class FakeTG:
+    def __init__(self) -> None:
+        self.deleted_batches: list[tuple[str, list[int]]] = []
+        self.deleted_bot_messages: list[tuple[int, int]] = []
+        self.read_calls: list[tuple[str, int, int]] = []
+        self.sent_messages: list[dict[str, Any]] = []
+        self.edited_messages: list[dict[str, Any]] = []
+        self.callback_answers: list[tuple[str, str]] = []
+        self.chat_bios: dict[int, dict[str, Any]] = {}
+        self.connections: dict[str, dict[str, Any]] = {}
+        self.command_calls: list[tuple[list[dict[str, str]], dict[str, Any] | None]] = []
+
+    def get_me(self) -> dict[str, Any]:
+        return {"id": 900000001, "username": "example_adblock_bot", "can_connect_to_business": True}
+
+    def get_business_connection(self, cid: str) -> dict[str, Any]:
+        return self.connections[cid]
+
+    def get_chat(self, chat_id: int) -> dict[str, Any]:
+        return self.chat_bios.get(chat_id, {"id": chat_id, "first_name": "Peer", "bio": ""})
+
+    def read_business_message(self, cid: str, chat_id: int, message_id: int) -> bool:
+        self.read_calls.append((cid, chat_id, message_id))
+        return True
+
+    def delete_business_messages(self, cid: str, message_ids: list[int]) -> bool:
+        self.deleted_batches.append((cid, list(message_ids)))
+        return True
+
+    def send_message(self, chat_id: int, text: str, **kwargs: Any) -> dict[str, Any]:
+        rec = {"chat_id": chat_id, "text": text, **kwargs}
+        self.sent_messages.append(rec)
+        return {"message_id": len(self.sent_messages)}
+
+    def edit_message_text(self, chat_id: int, message_id: int, text: str, **kwargs: Any) -> bool:
+        self.edited_messages.append({"chat_id": chat_id, "message_id": message_id, "text": text, **kwargs})
+        return True
+
+    def answer_callback_query(self, cb_id: str, text: str = "", show_alert: bool = False) -> bool:
+        self.callback_answers.append((cb_id, text))
+        return True
+
+    def delete_message(self, chat_id: int, message_id: int) -> bool:
+        self.deleted_bot_messages.append((chat_id, message_id))
+        return True
+
+    def download_file_bytes(self, file_id: str, max_bytes: int = 1_200_000) -> bytes | None:
+        return b"fake-jpeg"
+
+    def set_my_commands(
+        self,
+        commands: list[dict[str, str]],
+        scope: dict[str, Any] | None = None,
+    ) -> bool:
+        self.command_calls.append((list(commands), scope))
+        return True
+
+
+class FakeClassifier:
+    def __init__(
+        self,
+        verdict: Verdict | None = None,
+        *,
+        base_url: str = "https://default.example/v1",
+        api_key: str = "sk-default-master-0000",
+        model: str = "gpt-6.2-sol",
+        reasoning_effort: str = "",
+        probe_result: tuple[bool, str] = (True, "连通正常（42 ms）"),
+        models_result: tuple[bool, list[str], str] | None = None,
+        raise_on_classify: Exception | None = None,
+    ) -> None:
+        self.verdict = verdict or Verdict("ham", 0.1, "normal", "正常消息", used_llm=True)
+        self.base_url = base_url
+        self.api_key = api_key
+        self.model = model
+        self.reasoning_effort = reasoning_effort
+        self.probe_result = probe_result
+        self.models_result = models_result or (True, [model], "共拉取 1 个可用模型")
+        self.raise_on_classify = raise_on_classify
+        self.calls = 0
+        self.probe_calls = 0
+        self.list_models_calls = 0
+        self.last_context: list[str] = []
+
+    def probe(self, timeout: float | None = None) -> tuple[bool, str]:
+        self.probe_calls += 1
+        return self.probe_result
+
+    def list_models(self, timeout: float = 10.0) -> tuple[bool, list[str], str]:
+        self.list_models_calls += 1
+        return self.models_result
+
+    def classify(self, signals: dict[str, Any], prior_context: list[str], image_bytes: bytes | None = None) -> Verdict:
+        self.calls += 1
+        self.last_context = list(prior_context)
+        if self.raise_on_classify is not None:
+            raise self.raise_on_classify
+        return self.verdict
+
+
+class AdBlockTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.store = Store(Path(self.tmp.name) / "test.sqlite")
+        self.tg = FakeTG()
+        self.clf = FakeClassifier()
+        self.svc = AdBlockService(self.store, self.tg, self.clf)  # type: ignore[arg-type]
+        self.svc.handle_business_connection(
+            {
+                "id": "bc_1",
+                "user": {"id": 10001, "first_name": "Cat"},
+                "user_chat_id": 10001,
+                "is_enabled": True,
+                "rights": {"can_read_messages": True, "can_delete_all_messages": True},
+            }
+        )
+        self.tg.sent_messages.clear()
+
+    def tearDown(self) -> None:
+        self.store.close()
+        self.tmp.cleanup()
+
+    def test_owner_reply_auto_whitelists_peer(self) -> None:
+        # Owner sends 1 message to peer 20002
+        self.svc.handle_business_message(
+            {
+                "business_connection_id": "bc_1",
+                "message_id": 10,
+                "chat": {"id": 20002, "type": "private"},
+                "from": {"id": 10001, "first_name": "Cat"},
+                "text": "收到，发我链接吧",
+            }
+        )
+        # Peer replies with URL +敏感词 -> must NOT be deleted or sent to LLM!
+        self.svc.handle_business_message(
+            {
+                "business_connection_id": "bc_1",
+                "message_id": 11,
+                "chat": {"id": 20002, "type": "private"},
+                "from": {"id": 20002, "first_name": "Friend"},
+                "text": "这是代开会员测试链接 https://example.com",
+            }
+        )
+        self.assertEqual(self.tg.deleted_batches, [])
+        self.assertEqual(self.clf.calls, 0)
+
+    def test_two_step_bait_then_spam_deletes_both_messages(self) -> None:
+        # Step 1: Stranger sends "你好" with clean bio -> 0 LLM calls, not deleted yet
+        self.svc.handle_business_message(
+            {
+                "business_connection_id": "bc_1",
+                "message_id": 501,
+                "chat": {"id": 30003, "type": "private"},
+                "from": {"id": 30003, "first_name": "Stranger"},
+                "text": "你好",
+            }
+        )
+        self.assertEqual(self.clf.calls, 0)
+        self.assertEqual(self.tg.deleted_batches, [])
+
+        # Step 2: Stranger sends homophone ad -> LLM flags spam -> BOTH 501 and 502 deleted!
+        self.clf.verdict = Verdict("spam", 0.94, "scam_phishing", "兼职刷单诈骗广告", used_llm=True)
+        self.svc.handle_business_message(
+            {
+                "business_connection_id": "bc_1",
+                "message_id": 502,
+                "chat": {"id": 30003, "type": "private"},
+                "from": {"id": 30003, "first_name": "Stranger"},
+                "text": "宝子做抖音点👍日结300米吗？加薇信 abc123",
+            }
+        )
+        self.assertEqual(self.clf.calls, 1)
+        self.assertEqual(self.tg.deleted_batches, [("bc_1", [501, 502])])
+        self.assertEqual(len(self.tg.sent_messages), 1)
+        self.assertIn("已秒删私聊广告", self.tg.sent_messages[0]["text"])
+        self.assertIn("共 2 条", self.tg.sent_messages[0]["text"])
+
+    def test_profile_bio_spam_with_greeting_triggers_llm(self) -> None:
+        # Stranger only sends "哈喽", but bio has @channel promo -> NOT skipped as pure clean greeting!
+        self.tg.chat_bios[40004] = {"id": 40004, "first_name": "甜心", "bio": "看片福利进群 @xxx_channel"}
+        self.clf.verdict = Verdict("spam", 0.95, "profile_bio_spam", "空壳打招呼配合色情频道简介引流", used_llm=True)
+        self.svc.handle_business_message(
+            {
+                "business_connection_id": "bc_1",
+                "message_id": 601,
+                "chat": {"id": 40004, "type": "private"},
+                "from": {"id": 40004, "first_name": "甜心"},
+                "text": "哈喽",
+            }
+        )
+        self.assertEqual(self.clf.calls, 1)
+        self.assertEqual(self.tg.deleted_batches, [("bc_1", [601])])
+
+    def test_via_bot_inline_button_fast_rule_zero_llm(self) -> None:
+        sig = extract_signals(
+            {
+                "text": "全网最低价",
+                "via_bot": {"username": "PostBot"},
+                "reply_markup": {"inline_keyboard": [[{"text": "点击进入", "url": "https://t.me/spam"}]]},
+                "from": {"id": 50005, "first_name": "Ad"},
+            }
+        )
+        v = fast_rule_check(sig, [])
+        self.assertIsNotNone(v)
+        assert v is not None
+        self.assertEqual(v.verdict, "spam")
+        self.assertFalse(v.used_llm)
+
+    def test_recycle_allow_callback_whitelists_peer(self) -> None:
+        self.clf.verdict = Verdict("spam", 0.90, "promo_ad", "疑似推广", used_llm=True)
+        self.svc.handle_business_message(
+            {
+                "business_connection_id": "bc_1",
+                "message_id": 701,
+                "chat": {"id": 60006, "type": "private"},
+                "from": {"id": 60006, "first_name": "RealPerson"},
+                "text": "你好，我是隔壁公司的商务",
+            }
+        )
+        entries = self.store.list_recent_recycle(10001)
+        self.assertEqual(len(entries), 1)
+        eid = entries[0]["id"]
+
+        self.svc.handle_callback_query(
+            {
+                "id": "cb_99",
+                "from": {"id": 10001},
+                "data": f"allow:{eid}",
+                "message": {"chat": {"id": 10001}, "message_id": 1},
+            }
+        )
+        self.assertEqual(self.store.get_peer(10001, 60006)["status"], "trusted")
+
+    def test_other_user_cannot_bind_or_consume_llm(self) -> None:
+        # Another user 99999 tries to bind @example_adblock_bot in their Telegram Business settings
+        self.svc.handle_business_connection(
+            {
+                "id": "bc_intruder",
+                "user": {"id": 99999, "first_name": "Freeloader"},
+                "user_chat_id": 99999,
+                "is_enabled": True,
+                "rights": {"can_read_messages": True, "can_delete_all_messages": True},
+            }
+        )
+        self.assertIsNone(self.store.get_connection("bc_intruder"))
+        self.assertEqual(self.tg.sent_messages, [])
+
+        # Intruder's business_message arrives -> ignored, 0 LLM calls!
+        self.tg.connections["bc_intruder"] = {
+            "id": "bc_intruder",
+            "user": {"id": 99999, "first_name": "Freeloader"},
+            "user_chat_id": 99999,
+            "is_enabled": True,
+            "rights": {"can_read_messages": True, "can_delete_all_messages": True},
+        }
+        self.svc.handle_business_message(
+            {
+                "business_connection_id": "bc_intruder",
+                "message_id": 888,
+                "chat": {"id": 77777, "type": "private"},
+                "from": {"id": 77777, "first_name": "Spammer"},
+                "text": "加V看福利",
+            }
+        )
+        self.assertEqual(self.clf.calls, 0)
+        self.assertEqual(self.tg.deleted_batches, [])
+
+    def test_clickable_whitelist_links_and_inline_unallow_undo(self) -> None:
+        # Peer A: no username (tg://user?id= link)
+        self.tg.chat_bios[200101] = {"id": 200101, "first_name": "Alice", "last_name": "Example"}
+        self.store.set_peer_status(10001, 200101, "trusted", "manual_allow")
+        # Peer B: has username + private forwards, initially uncached profile (owner_replied)
+        self.tg.chat_bios[200102] = {
+            "id": 200102,
+            "first_name": "Bob Demo",
+            "username": "bob_demo",
+            "has_private_forwards": True,
+        }
+        self.store.set_peer_status(10001, 200102, "trusted", "owner_replied")
+
+        self.svc.handle_bot_message(
+            {
+                "chat": {"id": 10001, "type": "private"},
+                "from": {"id": 10001},
+                "text": "/whitelist",
+            }
+        )
+        self.assertEqual(len(self.tg.sent_messages), 1)
+        sent = self.tg.sent_messages[-1]
+        self.assertIn('<a href="tg://user?id=200101">Alice Example</a>', sent["text"])
+        self.assertIn('<a href="https://t.me/bob_demo">Bob Demo</a> (@bob_demo)', sent["text"])
+        self.assertIn("你主动回过消息", sent["text"])
+        kb_flat = [b["callback_data"] for row in sent["reply_markup"]["inline_keyboard"] for b in row]
+        self.assertIn("unallow_p:200101", kb_flat)
+        self.assertIn("unallow_p:200102", kb_flat)
+
+        # Tap inline remove button -> removes from whitelist and offers 1-tap undo
+        self.svc.handle_callback_query(
+            {
+                "id": "cb_unallow_1",
+                "from": {"id": 10001},
+                "data": "unallow_p:200101",
+                "message": {"chat": {"id": 10001}, "message_id": 10},
+            }
+        )
+        self.assertEqual(self.store.get_peer(10001, 200101)["status"], "unknown")
+        edited = self.tg.edited_messages[-1]
+        edit_kb = [b["callback_data"] for row in edited["reply_markup"]["inline_keyboard"] for b in row]
+        self.assertIn("reallow_p:200101", edit_kb)
+
+        # Tap undo -> back to trusted!
+        self.svc.handle_callback_query(
+            {
+                "id": "cb_reallow_1",
+                "from": {"id": 10001},
+                "data": "reallow_p:200101",
+                "message": {"chat": {"id": 10001}, "message_id": 10},
+            }
+        )
+        self.assertEqual(self.store.get_peer(10001, 200101)["status"], "trusted")
+
+    def test_multi_user_auth_isolation_quota_and_admin_revoke(self) -> None:
+        # 1. Unauthorized friend sends /start -> gets their own numeric ID, not /status
+        self.tg.chat_bios[20088] = {"id": 20088, "first_name": "小明", "username": "xiaoming_tg"}
+        self.svc.handle_bot_message(
+            {
+                "chat": {"id": 20088, "type": "private"},
+                "from": {"id": 20088, "first_name": "小明", "username": "xiaoming_tg"},
+                "text": "/start",
+            }
+        )
+        self.assertEqual(len(self.tg.sent_messages), 1)
+        self.assertEqual(self.tg.sent_messages[-1]["chat_id"], 20088)
+        self.assertIn("<code>20088</code>", self.tg.sent_messages[-1]["text"])
+        self.assertIn("仅对授权用户开放", self.tg.sent_messages[-1]["text"])
+
+        # 2. Admin authorizes 20088 via /adduser -> friend receives welcome push
+        self.tg.sent_messages.clear()
+        self.svc.handle_bot_message(
+            {
+                "chat": {"id": 10001, "type": "private"},
+                "from": {"id": 10001},
+                "text": "/adduser 20088 群友小明",
+            }
+        )
+        self.assertTrue(self.svc.is_owner(20088))
+        self.assertFalse(self.svc.is_admin(20088))
+        chats_notified = {m["chat_id"] for m in self.tg.sent_messages}
+        self.assertEqual(chats_notified, {10001, 20088})
+
+        # 3. Friend binds Telegram Business -> accepted; isolated recycle bin & alerts
+        self.tg.sent_messages.clear()
+        self.svc.handle_business_connection(
+            {
+                "id": "bc_friend",
+                "user": {"id": 20088, "first_name": "小明", "username": "xiaoming_tg"},
+                "user_chat_id": 20088,
+                "is_enabled": True,
+                "rights": {"can_read_messages": True, "can_delete_all_messages": True},
+            }
+        )
+        self.assertIsNotNone(self.store.get_connection("bc_friend"))
+        self.assertEqual(self.tg.sent_messages[-1]["chat_id"], 20088)
+
+        # 4. Friend cannot access admin-only /users or nav:users
+        self.tg.sent_messages.clear()
+        self.svc.handle_bot_message(
+            {"chat": {"id": 20088, "type": "private"}, "from": {"id": 20088}, "text": "/users"}
+        )
+        self.assertEqual(self.tg.sent_messages, [])
+        self.svc.handle_callback_query(
+            {
+                "id": "cb_guest_users",
+                "from": {"id": 20088},
+                "data": "nav:users",
+                "message": {"chat": {"id": 20088}, "message_id": 5},
+            }
+        )
+        self.assertEqual(self.tg.callback_answers[-1], ("cb_guest_users", "仅管理员可操作"))
+
+        # 5. Admin sets daily LLM quota to 1 for friend -> 1st spam calls LLM, 2nd skips LLM, fast-rule still deletes!
+        self.svc.handle_bot_message(
+            {"chat": {"id": 10001, "type": "private"}, "from": {"id": 10001}, "text": "/setlimit 20088 1"}
+        )
+        self.tg.sent_messages.clear()
+        self.clf.verdict = Verdict("spam", 0.95, "promo_ad", "刷单推广", used_llm=True)
+        self.svc.handle_business_message(
+            {
+                "business_connection_id": "bc_friend",
+                "message_id": 901,
+                "chat": {"id": 55001, "type": "private"},
+                "from": {"id": 55001, "first_name": "SpamA"},
+                "text": "日结兼职加微 abc",
+            }
+        )
+        self.assertEqual(self.clf.calls, 1)
+        self.assertEqual(self.tg.deleted_batches[-1], ("bc_friend", [901]))
+        # Alert went ONLY to friend 20088, and admin's recycle bin stays isolated (empty)!
+        self.assertEqual(self.tg.sent_messages[-1]["chat_id"], 20088)
+        self.assertEqual(len(self.store.list_recent_recycle(20088)), 1)
+        self.assertEqual(len(self.store.list_recent_recycle(10001)), 0)
+
+        # 2nd LLM-needing message hits quota (1/1) -> LLM skipped!
+        self.svc.handle_business_message(
+            {
+                "business_connection_id": "bc_friend",
+                "message_id": 902,
+                "chat": {"id": 55002, "type": "private"},
+                "from": {"id": 55002, "first_name": "SpamB"},
+                "text": "加V看福利哦",
+            }
+        )
+        self.assertEqual(self.clf.calls, 1)
+
+        # Free fast-rule (via_bot + inline URL button) STILL deletes even after LLM quota exhausted!
+        self.svc.handle_business_message(
+            {
+                "business_connection_id": "bc_friend",
+                "message_id": 903,
+                "chat": {"id": 55003, "type": "private"},
+                "from": {"id": 55003, "first_name": "SpamC"},
+                "text": "低价卡密",
+                "via_bot": {"username": "PostBot"},
+                "reply_markup": {"inline_keyboard": [[{"text": "进群", "url": "https://t.me/ad"}]]},
+            }
+        )
+        self.assertEqual(self.clf.calls, 1)
+        self.assertEqual(self.tg.deleted_batches[-1], ("bc_friend", [903]))
+
+        # 6. Admin removes 20088 via /users inline button -> immediate revocation + 1-tap undo restores note & limit
+        self.svc.handle_callback_query(
+            {
+                "id": "cb_del_u",
+                "from": {"id": 10001},
+                "data": "deluser_p:20088",
+                "message": {"chat": {"id": 10001}, "message_id": 20},
+            }
+        )
+        self.assertFalse(self.svc.is_owner(20088))
+        # Revoked user's business messages are immediately ignored (0 deletes, 0 LLM)
+        before_del = len(self.tg.deleted_batches)
+        self.svc.handle_business_message(
+            {
+                "business_connection_id": "bc_friend",
+                "message_id": 904,
+                "chat": {"id": 55004, "type": "private"},
+                "from": {"id": 55004, "first_name": "SpamD"},
+                "text": "低价卡密",
+                "via_bot": {"username": "PostBot"},
+                "reply_markup": {"inline_keyboard": [[{"text": "进群", "url": "https://t.me/ad"}]]},
+            }
+        )
+        self.assertEqual(len(self.tg.deleted_batches), before_del)
+
+        # Undo restore preserves note & custom daily_llm_limit=1
+        self.svc.handle_callback_query(
+            {
+                "id": "cb_readd_u",
+                "from": {"id": 10001},
+                "data": "readduser_p:20088",
+                "message": {"chat": {"id": 10001}, "message_id": 20},
+            }
+        )
+        self.assertTrue(self.svc.is_owner(20088))
+        restored = self.store.get_allowed_user(20088)
+        assert restored is not None
+        self.assertEqual(restored["note"], "群友小明")
+        self.assertEqual(restored["daily_llm_limit"], 1)
+
+    def test_contact_card_and_poll_signals_extracted_for_detection(self) -> None:
+        # Real bypass case: stranger sends a Telegram contact card with promo name & phone, empty text
+        msg = {
+            "business_connection_id": "bc_1",
+            "message_id": 950,
+            "chat": {"id": 88001, "type": "private"},
+            "from": {"id": 88001, "first_name": "Test", "last_name": "Sender", "is_premium": True},
+            "contact": {
+                "phone_number": "+1 555 010 0199",
+                "first_name": "源头Ai产品/官Key 主页万人交流群",
+                "user_id": 999888,
+            },
+        }
+        sig = extract_signals(msg)
+        self.assertEqual(sig["media_kind"], "contact")
+        self.assertEqual(sig["contact_info"]["name"], "源头Ai产品/官Key 主页万人交流群")
+        self.assertIn("源头Ai产品/官Key 主页万人交流群", sig["extra_text"])
+        self.assertIn("+1 555 010 0199", sig["extra_text"])
+
+        # Fast-rule does NOT falsely dismiss contact card as ham; hands off to LLM -> spam deleted!
+        self.assertIsNone(fast_rule_check(sig, []))
+        self.clf.verdict = Verdict("spam", 0.96, "promo_ad", "陌生人发送营销引流联系人名片", used_llm=True)
+        self.svc.handle_business_message(msg)
+        self.assertEqual(self.clf.calls, 1)
+        self.assertEqual(self.tg.deleted_batches[-1], ("bc_1", [950]))
+        entries = self.store.list_recent_recycle(10001)
+        self.assertIn("源头Ai产品/官Key 主页万人交流群", entries[0]["content_summary"])
+
+        # Hard-black term inside contact card triggers 0-LLM fast rule immediately!
+        black_sig = extract_signals(
+            {
+                "from": {"id": 88002, "first_name": "Ad"},
+                "contact": {"first_name": "同城约炮 看片群 主页有福利", "phone_number": "+1000"},
+            }
+        )
+        bv = fast_rule_check(black_sig, [])
+        self.assertIsNotNone(bv)
+        assert bv is not None
+        self.assertEqual(bv.verdict, "spam")
+        self.assertFalse(bv.used_llm)
+
+        # Poll / venue / document filename signals extracted too
+        poll_sig = extract_signals(
+            {
+                "from": {"id": 88003, "first_name": "PollAd"},
+                "poll": {"question": "免费领官Key进群吗", "options": [{"text": "进主页群"}, {"text": "联系客服"}]},
+            }
+        )
+        self.assertEqual(poll_sig["media_kind"], "poll")
+        self.assertIn("免费领官Key进群吗", poll_sig["extra_text"])
+
+    def test_validate_base_url_and_mask_api_key(self) -> None:
+        self.assertEqual(mask_api_key("sk-1234567890abcdef"), "sk-12***cdef")
+        self.assertEqual(mask_api_key("short"), "*****")
+
+        ok, norm = validate_base_url("https://api.openai.com/v1/chat/completions/", resolve_dns=False)
+        self.assertTrue(ok)
+        self.assertEqual(norm, "https://api.openai.com/v1")
+
+        for bad in (
+            "http://api.openai.com/v1",
+            "https://localhost/v1",
+            "https://127.0.0.1/v1",
+            "https://10.0.0.5/v1",
+            "https://169.254.169.254/latest",
+            "https://[::1]/v1",
+            "https://user:pass@api.openai.com/v1",
+            "https://api.openai.com/v1?foo=bar",
+        ):
+            ok_bad, _reason = validate_base_url(bad, resolve_dns=False)
+            self.assertFalse(ok_bad, f"Expected rejected URL: {bad}")
+
+    def test_byok_full_lifecycle_isolation_and_fail_closed(self) -> None:
+        created_byok: list[FakeClassifier] = []
+        next_probe: list[tuple[bool, str]] = [(True, "连通正常（35 ms）")]
+        next_classify_exc: list[Exception | None] = [None]
+
+        def factory(base_url: str, api_key: str, model: str) -> FakeClassifier:
+            inst = FakeClassifier(
+                verdict=Verdict("spam", 0.96, "promo_ad", "自有Key识别广告", used_llm=True),
+                base_url=base_url,
+                api_key=api_key,
+                model=model,
+                probe_result=next_probe[0],
+                raise_on_classify=next_classify_exc[0],
+            )
+            created_byok.append(inst)
+            return inst
+
+        svc = AdBlockService(
+            self.store,
+            self.tg,
+            self.clf,  # type: ignore[arg-type]
+            classifier_factory=factory,
+            resolve_base_url_dns=False,
+        )
+
+        # Authorize friend 20088 with strict default quota = 1 and bind their business connection
+        svc.handle_bot_message({"chat": {"id": 10001, "type": "private"}, "from": {"id": 10001}, "text": "/adduser 20088 朋友A"})
+        svc.handle_bot_message({"chat": {"id": 10001, "type": "private"}, "from": {"id": 10001}, "text": "/setlimit 20088 1"})
+        svc.handle_business_connection(
+            {
+                "id": "bc_byok",
+                "user": {"id": 20088, "first_name": "朋友A"},
+                "user_chat_id": 20088,
+                "is_enabled": True,
+                "rights": {"can_read_messages": True, "can_delete_all_messages": True},
+            }
+        )
+
+        # Unauthorized stranger 99999 cannot set API key
+        svc.handle_bot_message(
+            {
+                "chat": {"id": 99999, "type": "private"},
+                "from": {"id": 99999},
+                "message_id": 500,
+                "text": "/setkey sk-stranger-1234567890",
+            }
+        )
+        self.assertIsNone(self.store.get_user_api_config(99999))
+        self.assertEqual(created_byok, [])
+
+        # Friend uses up 1/1 default quota
+        self.clf.verdict = Verdict("spam", 0.93, "promo_ad", "默认模型拦截", used_llm=True)
+        svc.handle_business_message(
+            {
+                "business_connection_id": "bc_byok",
+                "message_id": 1001,
+                "chat": {"id": 70001, "type": "private"},
+                "from": {"id": 70001, "first_name": "Spam1"},
+                "text": "加V领福利",
+            }
+        )
+        self.assertEqual(self.clf.calls, 1)
+        # 2nd message hits 1/1 default limit -> skipped
+        svc.handle_business_message(
+            {
+                "business_connection_id": "bc_byok",
+                "message_id": 1002,
+                "chat": {"id": 70002, "type": "private"},
+                "from": {"id": 70002, "first_name": "Spam2"},
+                "text": "低价出售官Key",
+            }
+        )
+        self.assertEqual(self.clf.calls, 1)
+
+        # Friend opens 3-step guided wizard via button: Step 1 Base URL -> Step 2 API Key -> Step 3 Model
+        self.tg.sent_messages.clear()
+        svc.handle_callback_query(
+            {
+                "id": "cb_prompt",
+                "from": {"id": 20088},
+                "data": "apikey:prompt",
+                "message": {"chat": {"id": 20088}, "message_id": 33},
+            }
+        )
+        self.assertIn("第 1/3 步：Base URL", self.tg.edited_messages[-1]["text"])
+        # Step 1: send custom Base URL (with trailing /chat/completions to test normalization)
+        svc.handle_bot_message(
+            {
+                "chat": {"id": 20088, "type": "private"},
+                "from": {"id": 20088},
+                "message_id": 776,
+                "text": "https://api.friend.example/v1/chat/completions",
+            }
+        )
+        self.assertIn("第 2/3 步：API Key", self.tg.sent_messages[-1]["text"])
+        # Step 2: send API Key -> plaintext message MUST be deleted immediately
+        secret_key = "sk-friend-secret-key-9988"
+        svc.handle_bot_message(
+            {
+                "chat": {"id": 20088, "type": "private"},
+                "from": {"id": 20088},
+                "message_id": 777,
+                "text": secret_key,
+            }
+        )
+        self.assertIn((20088, 777), self.tg.deleted_bot_messages)
+        self.assertIn("第 3/3 步：选择或输入模型", self.tg.sent_messages[-1]["text"])
+        self.assertNotIn(secret_key, self.tg.sent_messages[-1]["text"])
+        # Step 3: send model name -> probed, saved, never echoed key in full
+        svc.handle_bot_message(
+            {
+                "chat": {"id": 20088, "type": "private"},
+                "from": {"id": 20088},
+                "message_id": 778,
+                "text": "gpt-4o-mini",
+            }
+        )
+        self.assertTrue(self.tg.sent_messages)
+        reply_txt = self.tg.sent_messages[-1]["text"]
+        self.assertNotIn(secret_key, reply_txt)
+        self.assertIn("sk-fr***9988", reply_txt)
+        self.assertIn("https://api.friend.example/v1", reply_txt)
+        self.assertIn("gpt-4o-mini", reply_txt)
+
+        saved_cfg = self.store.get_user_api_config(20088)
+        assert saved_cfg is not None
+        self.assertEqual(saved_cfg["base_url"], "https://api.friend.example/v1")
+        self.assertEqual(saved_cfg["model"], "gpt-4o-mini")
+
+        # Now friend receives 2 more spam messages -> BOTH bypass 1/1 default limit and use friend's own classifier!
+        default_calls_before = self.clf.calls
+        for mid, pid in ((1003, 70003), (1004, 70004)):
+            svc.handle_business_message(
+                {
+                    "business_connection_id": "bc_byok",
+                    "message_id": mid,
+                    "chat": {"id": pid, "type": "private"},
+                    "from": {"id": pid, "first_name": f"Spam{mid}"},
+                    "text": "加主页交流群领API",
+                }
+            )
+        self.assertEqual(self.clf.calls, default_calls_before)
+        self.assertEqual(self.tg.deleted_batches[-2:], [("bc_byok", [1003]), ("bc_byok", [1004])])
+        self.assertEqual(created_byok[-1].api_key, secret_key)
+        self.assertEqual(created_byok[-1].model, "gpt-4o-mini")
+
+        # Admin /users shows BYOK badge without leaking friend's key or URL
+        self.tg.sent_messages.clear()
+        svc.handle_bot_message({"chat": {"id": 10001, "type": "private"}, "from": {"id": 10001}, "text": "/users"})
+        users_txt = self.tg.sent_messages[-1]["text"]
+        self.assertIn("🔑自有Key", users_txt)
+        self.assertNotIn(secret_key, users_txt)
+        self.assertNotIn("api.friend.example", users_txt)
+
+        # Failed /setkey probe does NOT overwrite existing working config
+        next_probe[0] = (False, "API Key 无效或未授权 (HTTP 401)")
+        svc.handle_bot_message(
+            {
+                "chat": {"id": 20088, "type": "private"},
+                "from": {"id": 20088},
+                "message_id": 778,
+                "text": "/setkey sk-broken-key-000000",
+            }
+        )
+        self.assertIn((20088, 778), self.tg.deleted_bot_messages)
+        still_cfg = self.store.get_user_api_config(20088)
+        assert still_cfg is not None
+        self.assertEqual(still_cfg["api_key"], secret_key)
+
+        # Runtime BYOK failure MUST NOT fall back to admin default key, and sends rate-limited notice once
+        next_classify_exc[0] = RuntimeError("upstream down")
+        self.tg.sent_messages.clear()
+        for mid, pid in ((1005, 70005), (1006, 70006)):
+            svc.handle_business_message(
+                {
+                    "business_connection_id": "bc_byok",
+                    "message_id": mid,
+                    "chat": {"id": pid, "type": "private"},
+                    "from": {"id": pid, "first_name": f"Spam{mid}"},
+                    "text": "测试自有key故障不回退",
+                }
+            )
+        self.assertEqual(self.clf.calls, default_calls_before)
+        err_notices = [m for m in self.tg.sent_messages if m["chat_id"] == 20088 and "自有 API Key 调用失败" in m["text"]]
+        self.assertEqual(len(err_notices), 1)
+
+        # Admin uses 2-token `/setkey key model` (defaults Base URL to OpenAI official)
+        next_probe[0] = (True, "连通正常（28 ms）")
+        next_classify_exc[0] = None
+        svc.handle_bot_message(
+            {
+                "chat": {"id": 10001, "type": "private"},
+                "from": {"id": 10001},
+                "message_id": 800,
+                "text": "/setkey sk-admin-custom-1234 gpt-4o-mini",
+            }
+        )
+        self.assertIn((10001, 800), self.tg.deleted_bot_messages)
+        admin_cfg = self.store.get_user_api_config(10001)
+        assert admin_cfg is not None
+        self.assertEqual(admin_cfg["base_url"], "https://api.openai.com/v1")
+        self.assertEqual(admin_cfg["model"], "gpt-4o-mini")
+        self.assertEqual(created_byok[-1].base_url, "https://api.openai.com/v1")
+
+        # Friend clears custom key via button -> back to default channel
+        svc.handle_callback_query(
+            {
+                "id": "cb_clear",
+                "from": {"id": 20088},
+                "data": "apikey:clear",
+                "message": {"chat": {"id": 20088}, "message_id": 34},
+            }
+        )
+        self.assertIsNone(self.store.get_user_api_config(20088))
+
+    def test_global_default_byok_only_and_setlimit_override(self) -> None:
+        # Newly added user defaults to LIMIT_BYOK_ONLY (-1)
+        self.svc.handle_bot_message({"chat": {"id": 10001, "type": "private"}, "from": {"id": 10001}, "text": "/adduser 30088 新朋友"})
+        rec = self.store.get_allowed_user(30088)
+        assert rec is not None
+        self.assertEqual(rec["daily_llm_limit"], LIMIT_BYOK_ONLY)
+        welcome_msgs = [m for m in self.tg.sent_messages if m["chat_id"] == 30088]
+        self.assertTrue(welcome_msgs)
+        self.assertIn("配置我的 API Key", str(welcome_msgs[-1].get("reply_markup")))
+
+        self.svc.handle_business_connection(
+            {
+                "id": "bc_newbie",
+                "user": {"id": 30088, "first_name": "新朋友"},
+                "user_chat_id": 30088,
+                "is_enabled": True,
+                "rights": {"can_read_messages": True, "can_delete_all_messages": True},
+            }
+        )
+
+        # Admin /users shows 待填Key badge; user /status shows 待配置自有 API Key
+        self.tg.sent_messages.clear()
+        self.svc.handle_bot_message({"chat": {"id": 10001, "type": "private"}, "from": {"id": 10001}, "text": "/users"})
+        self.assertIn("⏳待填Key", self.tg.sent_messages[-1]["text"])
+        self.svc.handle_bot_message({"chat": {"id": 30088, "type": "private"}, "from": {"id": 30088}, "text": "/status"})
+        self.assertIn("待配置自有 API Key", self.tg.sent_messages[-1]["text"])
+
+        # Incoming LLM-requiring message does NOT consume admin default key and notifies once per hour
+        self.tg.sent_messages.clear()
+        for mid, pid in ((1101, 80001), (1102, 80002)):
+            self.svc.handle_business_message(
+                {
+                    "business_connection_id": "bc_newbie",
+                    "message_id": mid,
+                    "chat": {"id": pid, "type": "private"},
+                    "from": {"id": pid, "first_name": f"Ad{mid}"},
+                    "text": "加V看福利哦",
+                }
+            )
+        self.assertEqual(self.clf.calls, 0)
+        req_notices = [m for m in self.tg.sent_messages if m["chat_id"] == 30088 and "尚未配置自有 API Key" in m["text"]]
+        self.assertEqual(len(req_notices), 1)
+
+        # Free fast-rule still deletes even without a key
+        self.svc.handle_business_message(
+            {
+                "business_connection_id": "bc_newbie",
+                "message_id": 1103,
+                "chat": {"id": 80003, "type": "private"},
+                "from": {"id": 80003, "first_name": "FastAd"},
+                "text": "低价卡密",
+                "via_bot": {"username": "PostBot"},
+                "reply_markup": {"inline_keyboard": [[{"text": "进群", "url": "https://t.me/ad"}]]},
+            }
+        )
+        self.assertEqual(self.clf.calls, 0)
+        self.assertEqual(self.tg.deleted_batches[-1], ("bc_newbie", [1103]))
+
+        # Admin can grant temporary default quota and toggle back via `/setlimit ID byok`
+        self.svc.handle_bot_message({"chat": {"id": 10001, "type": "private"}, "from": {"id": 10001}, "text": "/setlimit 30088 5"})
+        self.assertEqual(self.store.get_allowed_user(30088)["daily_llm_limit"], 5)  # type: ignore[index]
+        self.svc.handle_bot_message({"chat": {"id": 10001, "type": "private"}, "from": {"id": 10001}, "text": "/setlimit 30088 byok"})
+        self.assertEqual(self.store.get_allowed_user(30088)["daily_llm_limit"], LIMIT_BYOK_ONLY)  # type: ignore[index]
+
+    def test_byok_model_picker_pagination_and_reasoning_effort_controls(self) -> None:
+        self.assertEqual(normalize_reasoning_effort("默认"), "")
+        self.assertEqual(normalize_reasoning_effort("LOW"), "low")
+        self.assertEqual(normalize_reasoning_effort("极高"), "xhigh")
+        self.assertIsNone(normalize_reasoning_effort("invalid_level"))
+
+        sample_models = [
+            "gpt-6.2-sol",
+            "gpt-5.4-mini",
+            "gpt-4o-mini",
+            "o3-mini",
+            "gemini-2.5-flash",
+            "gemini-2.5-pro",
+            "claude-sonnet-4",
+            "deepseek-chat",
+            "deepseek-reasoner",
+            "qwen-max",
+        ]
+        created: list[FakeClassifier] = []
+
+        def factory(base_url: str, api_key: str, model: str, reasoning_effort: str = "") -> FakeClassifier:
+            # Simulate gpt-4o-mini rejecting any non-empty reasoning_effort with HTTP 400
+            if model == "gpt-4o-mini" and reasoning_effort:
+                probe_res = (False, "HTTP 400：reasoning_effort not supported for gpt-4o-mini")
+            else:
+                probe_res = (True, "连通正常（30 ms）")
+            inst = FakeClassifier(
+                verdict=Verdict("spam", 0.97, "promo_ad", "模型识别广告", used_llm=True),
+                base_url=base_url,
+                api_key=api_key,
+                model=model,
+                reasoning_effort=reasoning_effort,
+                probe_result=probe_res,
+                models_result=(True, sample_models, f"共拉取 {len(sample_models)} 个可用模型"),
+            )
+            created.append(inst)
+            return inst
+
+        svc = AdBlockService(
+            self.store,
+            self.tg,
+            self.clf,  # type: ignore[arg-type]
+            classifier_factory=factory,
+            resolve_base_url_dns=False,
+        )
+
+        # User 10001 sets own API key
+        svc.handle_bot_message(
+            {
+                "chat": {"id": 10001, "type": "private"},
+                "from": {"id": 10001},
+                "message_id": 2001,
+                "text": "/setkey sk-custom-picker-key-1234 https://api.custom.example/v1 gpt-5.4-mini",
+            }
+        )
+
+        # Open paginated model list (page 0 has 8 models + next page button)
+        svc.handle_callback_query(
+            {
+                "id": "cb_m0",
+                "from": {"id": 10001},
+                "data": "apikey:models:0",
+                "message": {"chat": {"id": 10001}, "message_id": 50},
+            }
+        )
+        p0_kb = [b["callback_data"] for row in self.tg.edited_messages[-1]["reply_markup"]["inline_keyboard"] for b in row]
+        self.assertIn("apikey:msel:0", p0_kb)
+        self.assertIn("apikey:msel:7", p0_kb)
+        self.assertIn("apikey:models:1", p0_kb)
+
+        # Go to page 1 and pick index 8 (deepseek-reasoner)
+        svc.handle_callback_query(
+            {
+                "id": "cb_m1",
+                "from": {"id": 10001},
+                "data": "apikey:models:1",
+                "message": {"chat": {"id": 10001}, "message_id": 50},
+            }
+        )
+        p1_kb = [b["callback_data"] for row in self.tg.edited_messages[-1]["reply_markup"]["inline_keyboard"] for b in row]
+        self.assertIn("apikey:msel:8", p1_kb)
+        self.assertIn("apikey:msel:9", p1_kb)
+
+        svc.handle_callback_query(
+            {
+                "id": "cb_msel8",
+                "from": {"id": 10001},
+                "data": "apikey:msel:8",
+                "message": {"chat": {"id": 10001}, "message_id": 50},
+            }
+        )
+        self.assertEqual(self.store.get_user_api_config(10001)["model"], "deepseek-reasoner")  # type: ignore[index]
+
+        # Switch reasoning effort to high via inline button
+        svc.handle_callback_query(
+            {
+                "id": "cb_esel_high",
+                "from": {"id": 10001},
+                "data": "apikey:esel:high",
+                "message": {"chat": {"id": 10001}, "message_id": 50},
+            }
+        )
+        cfg = self.store.get_user_api_config(10001)
+        assert cfg is not None
+        self.assertEqual(cfg["reasoning_effort"], "high")
+
+        # Runtime business message uses chosen model + reasoning_effort
+        svc.handle_business_message(
+            {
+                "business_connection_id": "bc_1",
+                "message_id": 1201,
+                "chat": {"id": 91001, "type": "private"},
+                "from": {"id": 91001, "first_name": "SpamR"},
+                "text": "加主页交流群领API",
+            }
+        )
+        self.assertEqual(created[-1].model, "deepseek-reasoner")
+        self.assertEqual(created[-1].reasoning_effort, "high")
+
+        # Switching to non-reasoning model gpt-4o-mini via manual prompt auto-resets unsupported effort to default!
+        svc.handle_callback_query(
+            {
+                "id": "cb_mprompt",
+                "from": {"id": 10001},
+                "data": "apikey:mprompt",
+                "message": {"chat": {"id": 10001}, "message_id": 50},
+            }
+        )
+        self.tg.sent_messages.clear()
+        svc.handle_bot_message(
+            {
+                "chat": {"id": 10001, "type": "private"},
+                "from": {"id": 10001},
+                "message_id": 2002,
+                "text": "gpt-4o-mini",
+            }
+        )
+        cfg2 = self.store.get_user_api_config(10001)
+        assert cfg2 is not None
+        self.assertEqual(cfg2["model"], "gpt-4o-mini")
+        self.assertEqual(cfg2["reasoning_effort"], "")
+        self.assertIn("已自动重置为「默认」", self.tg.sent_messages[-1]["text"])
+
+        # Attempting to set effort=high on gpt-4o-mini is rejected cleanly without mutating DB
+        self.tg.sent_messages.clear()
+        svc.handle_bot_message(
+            {
+                "chat": {"id": 10001, "type": "private"},
+                "from": {"id": 10001},
+                "message_id": 2003,
+                "text": "/seteffort high",
+            }
+        )
+        self.assertEqual(self.store.get_user_api_config(10001)["reasoning_effort"], "")  # type: ignore[index]
+        self.assertIn("不支持思考强度", self.tg.sent_messages[-1]["text"])
+
+    def test_legacy_user_api_configs_schema_auto_migrates_reasoning_effort(self) -> None:
+        import sqlite3
+
+        legacy_path = Path(self.tmp.name) / "legacy.sqlite"
+        conn = sqlite3.connect(str(legacy_path))
+        conn.execute(
+            """
+            CREATE TABLE user_api_configs (
+                owner_user_id INTEGER PRIMARY KEY,
+                api_key TEXT NOT NULL,
+                base_url TEXT NOT NULL DEFAULT '',
+                model TEXT NOT NULL DEFAULT '',
+                updated_at INTEGER NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            "INSERT INTO user_api_configs VALUES (12345, 'sk-old-12345678', 'https://api.openai.com/v1', 'gpt-4o-mini', 100)"
+        )
+        conn.commit()
+        conn.close()
+
+        migrated_store = Store(legacy_path)
+        try:
+            row = migrated_store.get_user_api_config(12345)
+            assert row is not None
+            self.assertEqual(row["api_key"], "sk-old-12345678")
+            self.assertEqual(row["reasoning_effort"], "")
+            self.assertTrue(migrated_store.update_user_api_effort(12345, "low"))
+            self.assertEqual(migrated_store.get_user_api_config(12345)["reasoning_effort"], "low")  # type: ignore[index]
+        finally:
+            migrated_store.close()
+
+    def test_prompt_stays_active_on_failure_and_auto_discovers_model_for_custom_base(self) -> None:
+        def factory(base_url: str, api_key: str, model: str, reasoning_effort: str = "") -> FakeClassifier:
+            if api_key == "sk-bad-key-00000000":
+                return FakeClassifier(
+                    base_url=base_url,
+                    api_key=api_key,
+                    model=model,
+                    reasoning_effort=reasoning_effort,
+                    probe_result=(False, "API Key 无效或未授权 (HTTP 401)"),
+                    models_result=(False, [], "API Key 无效或未授权 (HTTP 401)"),
+                )
+            if base_url == "https://api.deepseek.com":
+                ok_m = model in ("deepseek-flash", "deepseek-v4-pro")
+                return FakeClassifier(
+                    base_url=base_url,
+                    api_key=api_key,
+                    model=model,
+                    reasoning_effort=reasoning_effort,
+                    probe_result=(True, "连通正常（50 ms）") if ok_m else (False, "HTTP 400：unsupported model"),
+                    models_result=(True, ["deepseek-flash", "deepseek-v4-pro"], "共拉取 2 个可用模型"),
+                )
+            if base_url == "https://api.openai.com/v1":
+                ok_m = model in ("gpt-5-mini", "gpt-4o-mini")
+                return FakeClassifier(
+                    base_url=base_url,
+                    api_key=api_key,
+                    model=model,
+                    reasoning_effort=reasoning_effort,
+                    probe_result=(True, "连通正常（40 ms）") if ok_m else (False, "HTTP 404：model not found"),
+                    models_result=(True, ["gpt-5-mini", "gpt-4o-mini"], "共拉取 2 个可用模型"),
+                )
+            return FakeClassifier(base_url=base_url, api_key=api_key, model=model, reasoning_effort=reasoning_effort)
+
+        svc = AdBlockService(
+            self.store,
+            self.tg,
+            self.clf,  # type: ignore[arg-type]
+            classifier_factory=factory,
+            resolve_base_url_dns=False,
+        )
+
+        # Flow A: 3-step wizard with per-step failure retention + DeepSeek auto-detect model button
+        svc.handle_callback_query(
+            {
+                "id": "cb_p1",
+                "from": {"id": 10001},
+                "data": "apikey:prompt",
+                "message": {"chat": {"id": 10001}, "message_id": 60},
+            }
+        )
+        # Step 1 failure (http:// rejected) -> stays in Step 1 so user directly retries!
+        self.tg.sent_messages.clear()
+        svc.handle_bot_message(
+            {"chat": {"id": 10001, "type": "private"}, "from": {"id": 10001}, "message_id": 3000, "text": "http://api.deepseek.com"}
+        )
+        self.assertIn("当前仍处于第 1/3 步", self.tg.sent_messages[-1]["text"])
+        # Step 1 retry directly with https://api.deepseek.com -> moves to Step 2
+        svc.handle_bot_message(
+            {"chat": {"id": 10001, "type": "private"}, "from": {"id": 10001}, "message_id": 3001, "text": "https://api.deepseek.com"}
+        )
+        self.assertIn("第 2/3 步：API Key", self.tg.sent_messages[-1]["text"])
+
+        # Step 2 failure (401 bad key) -> plaintext deleted, stays in Step 2!
+        svc.handle_bot_message(
+            {"chat": {"id": 10001, "type": "private"}, "from": {"id": 10001}, "message_id": 3002, "text": "sk-bad-key-00000000"}
+        )
+        self.assertIn((10001, 3002), self.tg.deleted_bot_messages)
+        self.assertIn("当前仍处于第 2/3 步", self.tg.sent_messages[-1]["text"])
+
+        # Step 2 retry directly with good key -> deleted, prefetches /models, enters Step 3 with quick model buttons!
+        svc.handle_bot_message(
+            {"chat": {"id": 10001, "type": "private"}, "from": {"id": 10001}, "message_id": 3003, "text": "sk-good-deepseek-123456"}
+        )
+        self.assertIn((10001, 3003), self.tg.deleted_bot_messages)
+        self.assertIn("第 3/3 步：选择或输入模型", self.tg.sent_messages[-1]["text"])
+        step3_kb = [b["callback_data"] for row in self.tg.sent_messages[-1]["reply_markup"]["inline_keyboard"] for b in row]
+        self.assertIn("apikey:wiz_model_auto", step3_kb)
+        self.assertIn("apikey:wiz_msel:0", step3_kb)
+
+        # Step 3 failure (bad model name) -> stays in Step 3 keeping Base URL & Key!
+        svc.handle_bot_message(
+            {"chat": {"id": 10001, "type": "private"}, "from": {"id": 10001}, "message_id": 3004, "text": "wrong-model"}
+        )
+        self.assertIn("当前仍处于第 3/3 步", self.tg.sent_messages[-1]["text"])
+        self.assertIsNone(self.store.get_user_api_config(10001))
+
+        # Step 3 click "自动检测模型" button -> auto-picks deepseek-flash & saves!
+        svc.handle_callback_query(
+            {
+                "id": "cb_auto",
+                "from": {"id": 10001},
+                "data": "apikey:wiz_model_auto",
+                "message": {"chat": {"id": 10001}, "message_id": 62},
+            }
+        )
+        cfg = self.store.get_user_api_config(10001)
+        assert cfg is not None
+        self.assertEqual(cfg["base_url"], "https://api.deepseek.com")
+        self.assertEqual(cfg["model"], "deepseek-flash")
+
+        # Flow B: Click "默认 OpenAI 官方" button + send key + reply "跳过" -> OpenAI official + auto-detected gpt-5-mini!
+        svc.handle_callback_query(
+            {
+                "id": "cb_p2",
+                "from": {"id": 10001},
+                "data": "apikey:prompt",
+                "message": {"chat": {"id": 10001}, "message_id": 63},
+            }
+        )
+        svc.handle_callback_query(
+            {
+                "id": "cb_def_oai",
+                "from": {"id": 10001},
+                "data": "apikey:wiz_base_default",
+                "message": {"chat": {"id": 10001}, "message_id": 63},
+            }
+        )
+        self.assertIn("https://api.openai.com/v1", self.tg.edited_messages[-1]["text"])
+        svc.handle_bot_message(
+            {"chat": {"id": 10001, "type": "private"}, "from": {"id": 10001}, "message_id": 3005, "text": "sk-good-openai-999999"}
+        )
+        svc.handle_bot_message(
+            {"chat": {"id": 10001, "type": "private"}, "from": {"id": 10001}, "message_id": 3006, "text": "跳过"}
+        )
+        cfg_oai = self.store.get_user_api_config(10001)
+        assert cfg_oai is not None
+        self.assertEqual(cfg_oai["base_url"], "https://api.openai.com/v1")
+        self.assertEqual(cfg_oai["model"], "gpt-5-mini")
+
+        # Guided manual model prompt also stays active on invalid model so user can immediately retry
+        svc.handle_callback_query(
+            {
+                "id": "cb_mp1",
+                "from": {"id": 10001},
+                "data": "apikey:mprompt",
+                "message": {"chat": {"id": 10001}, "message_id": 64},
+            }
+        )
+        self.tg.sent_messages.clear()
+        svc.handle_bot_message(
+            {"chat": {"id": 10001, "type": "private"}, "from": {"id": 10001}, "message_id": 3007, "text": "nonexistent-model"}
+        )
+        self.assertIn("当前仍处于模型输入状态", self.tg.sent_messages[-1]["text"])
+        self.assertEqual(self.store.get_user_api_config(10001)["model"], "gpt-5-mini")  # type: ignore[index]
+
+        svc.handle_bot_message(
+            {"chat": {"id": 10001, "type": "private"}, "from": {"id": 10001}, "message_id": 3008, "text": "gpt-4o-mini"}
+        )
+        self.assertEqual(self.store.get_user_api_config(10001)["model"], "gpt-4o-mini")  # type: ignore[index]
+
+    def test_admin_shared_api_config_live_sync_privacy_and_controls(self) -> None:
+        created: list[FakeClassifier] = []
+
+        def factory(base_url: str, api_key: str, model: str, reasoning_effort: str = "") -> FakeClassifier:
+            inst = FakeClassifier(
+                verdict=Verdict("spam", 0.96, "promo_ad", "共享模型识别广告", used_llm=True),
+                base_url=base_url,
+                api_key=api_key,
+                model=model,
+                reasoning_effort=reasoning_effort,
+                probe_result=(True, "连通正常（30 ms）"),
+                models_result=(True, ["deepseek-flash", "deepseek-v4-pro"], "共拉取 2 个可用模型"),
+            )
+            created.append(inst)
+            return inst
+
+        svc = AdBlockService(
+            self.store,
+            self.tg,
+            self.clf,  # type: ignore[arg-type]
+            classifier_factory=factory,
+            resolve_base_url_dns=False,
+        )
+
+        # 1. Admin configures own DeepSeek key + model + effort=low
+        admin_secret_1 = "sk-admin-deepseek-secret-1111"
+        svc.handle_bot_message(
+            {
+                "chat": {"id": 10001, "type": "private"},
+                "from": {"id": 10001},
+                "message_id": 4001,
+                "text": f"/setkey {admin_secret_1} https://api.deepseek.com deepseek-flash",
+            }
+        )
+        svc.handle_bot_message(
+            {"chat": {"id": 10001, "type": "private"}, "from": {"id": 10001}, "message_id": 4002, "text": "/seteffort low"}
+        )
+
+        # 2. Admin adds friend A with inline button toggle on adduser confirmation card
+        self.tg.sent_messages.clear()
+        svc.handle_bot_message(
+            {"chat": {"id": 10001, "type": "private"}, "from": {"id": 10001}, "text": "/adduser 40001 好友A"}
+        )
+        admin_card = [m for m in self.tg.sent_messages if m["chat_id"] == 10001][-1]
+        card_cbs = [b["callback_data"] for row in admin_card["reply_markup"]["inline_keyboard"] for b in row]
+        self.assertIn("sharekey_c:40001", card_cbs)
+        self.assertFalse(bool(self.store.get_allowed_user(40001)["share_admin_key"]))  # type: ignore[index]
+
+        # Click "共享我的 API 配置给 TA" on confirmation card -> enabled + notifies friend A
+        self.tg.sent_messages.clear()
+        svc.handle_callback_query(
+            {
+                "id": "cb_share_c",
+                "from": {"id": 10001},
+                "data": "sharekey_c:40001",
+                "message": {"chat": {"id": 10001}, "message_id": 70},
+            }
+        )
+        self.assertTrue(bool(self.store.get_allowed_user(40001)["share_admin_key"]))  # type: ignore[index]
+        friend_notice = [m for m in self.tg.sent_messages if m["chat_id"] == 40001][-1]["text"]
+        self.assertIn("共享 AI 识别配置", friend_notice)
+        self.assertIn("deepseek-flash", friend_notice)
+        self.assertNotIn(admin_secret_1, friend_notice)
+        self.assertNotIn("api.deepseek.com", friend_notice)
+
+        # Friend A binds Telegram Business and checks /status & /apikey -> sees shared model, NEVER admin's key or base_url
+        svc.handle_business_connection(
+            {
+                "id": "bc_shared_a",
+                "user": {"id": 40001, "first_name": "好友A"},
+                "user_chat_id": 40001,
+                "is_enabled": True,
+                "rights": {"can_read_messages": True, "can_delete_all_messages": True},
+            }
+        )
+        self.tg.sent_messages.clear()
+        svc.handle_bot_message({"chat": {"id": 40001, "type": "private"}, "from": {"id": 40001}, "text": "/status"})
+        st_txt = self.tg.sent_messages[-1]["text"]
+        self.assertIn("管理员共享配置", st_txt)
+        self.assertIn("deepseek-flash", st_txt)
+        self.assertNotIn(admin_secret_1, st_txt)
+        self.assertNotIn("api.deepseek.com", st_txt)
+
+        # 3. Incoming ad to Friend A uses admin's deepseek-flash + low + admin_secret_1!
+        created.clear()
+        svc.handle_business_message(
+            {
+                "business_connection_id": "bc_shared_a",
+                "message_id": 5001,
+                "chat": {"id": 95001, "type": "private"},
+                "from": {"id": 95001, "first_name": "Ad1"},
+                "text": "加主页交流群领API",
+            }
+        )
+        self.assertEqual(len(created), 1)
+        self.assertEqual(created[-1].api_key, admin_secret_1)
+        self.assertEqual(created[-1].base_url, "https://api.deepseek.com")
+        self.assertEqual(created[-1].model, "deepseek-flash")
+        self.assertEqual(created[-1].reasoning_effort, "low")
+        self.assertEqual(self.tg.deleted_batches[-1], ("bc_shared_a", [5001]))
+
+        # 4. LIVE SYNC: Admin changes model -> deepseek-v4-pro, effort -> high, AND rotates key -> Friend A immediately follows!
+        admin_secret_2 = "sk-admin-rotated-secret-2222"
+        svc.handle_bot_message(
+            {
+                "chat": {"id": 10001, "type": "private"},
+                "from": {"id": 10001},
+                "message_id": 4003,
+                "text": f"/setkey {admin_secret_2} https://api.deepseek.com deepseek-v4-pro",
+            }
+        )
+        svc.handle_bot_message(
+            {"chat": {"id": 10001, "type": "private"}, "from": {"id": 10001}, "message_id": 4004, "text": "/seteffort high"}
+        )
+        created.clear()
+        svc.handle_business_message(
+            {
+                "business_connection_id": "bc_shared_a",
+                "message_id": 5002,
+                "chat": {"id": 95002, "type": "private"},
+                "from": {"id": 95002, "first_name": "Ad2"},
+                "text": "低价出售官Key加群",
+            }
+        )
+        self.assertEqual(created[-1].api_key, admin_secret_2)
+        self.assertEqual(created[-1].model, "deepseek-v4-pro")
+        self.assertEqual(created[-1].reasoning_effort, "high")
+
+        # Friend A /status also live-reflects deepseek-v4-pro + 高
+        self.tg.sent_messages.clear()
+        svc.handle_bot_message({"chat": {"id": 40001, "type": "private"}, "from": {"id": 40001}, "text": "/status"})
+        self.assertIn("deepseek-v4-pro", self.tg.sent_messages[-1]["text"])
+        self.assertIn("思考:高", self.tg.sent_messages[-1]["text"])
+        self.assertNotIn(admin_secret_2, self.tg.sent_messages[-1]["text"])
+
+        # 5. Admin adds friend B directly with `/adduser 40002 好友B 共享` -> shared from day 0!
+        self.tg.sent_messages.clear()
+        svc.handle_bot_message(
+            {"chat": {"id": 10001, "type": "private"}, "from": {"id": 10001}, "text": "/adduser 40002 好友B 共享"}
+        )
+        rec_b = self.store.get_allowed_user(40002)
+        assert rec_b is not None
+        self.assertEqual(rec_b["note"], "好友B")
+        self.assertEqual(rec_b["share_admin_key"], 1)
+
+        # 6. Admin revokes sharing for Friend A via /users inline button -> immediately falls back to BYOK-only (0 LLM calls)
+        svc.handle_callback_query(
+            {
+                "id": "cb_unshare_p",
+                "from": {"id": 10001},
+                "data": "unsharekey_p:40001",
+                "message": {"chat": {"id": 10001}, "message_id": 71},
+            }
+        )
+        self.assertEqual(self.store.get_allowed_user(40001)["share_admin_key"], 0)  # type: ignore[index]
+        created.clear()
+        default_before = self.clf.calls
+        svc.handle_business_message(
+            {
+                "business_connection_id": "bc_shared_a",
+                "message_id": 5003,
+                "chat": {"id": 95003, "type": "private"},
+                "from": {"id": 95003, "first_name": "Ad3"},
+                "text": "加V看福利哦",
+            }
+        )
+        self.assertEqual(created, [])
+        self.assertEqual(self.clf.calls, default_before)
+
+        # 7. Delete + undo restore preserves share_admin_key=1 for Friend B
+        svc.handle_callback_query(
+            {
+                "id": "cb_del_b",
+                "from": {"id": 10001},
+                "data": "deluser_p:40002",
+                "message": {"chat": {"id": 10001}, "message_id": 71},
+            }
+        )
+        svc.handle_callback_query(
+            {
+                "id": "cb_readd_b",
+                "from": {"id": 10001},
+                "data": "readduser_p:40002",
+                "message": {"chat": {"id": 10001}, "message_id": 71},
+            }
+        )
+        self.assertEqual(self.store.get_allowed_user(40002)["share_admin_key"], 1)  # type: ignore[index]
+
+    def test_bot_commands_include_users_only_for_admin_scope(self) -> None:
+        self.tg.command_calls.clear()
+        self.svc.sync_bot_commands()
+        self.assertEqual(len(self.tg.command_calls), 2)
+        default_cmds, default_scope = self.tg.command_calls[0]
+        admin_cmds, admin_scope = self.tg.command_calls[1]
+        self.assertIsNone(default_scope)
+        self.assertNotIn("users", [c["command"] for c in default_cmds])
+        self.assertEqual(admin_scope, {"type": "chat", "chat_id": 10001})
+        admin_names = [c["command"] for c in admin_cmds]
+        self.assertIn("users", admin_names)
+        self.assertEqual(admin_names.index("users"), admin_names.index("blacklist") + 1)
+
+        # Fresh instance without explicit owner: only default commands at startup,
+        # then admin scope is registered upon first business_connection binding.
+        tmp2 = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp2.cleanup)
+        store2 = Store(Path(tmp2.name) / "fresh.db")
+        self.addCleanup(store2.close)
+        tg2 = FakeTG()
+        svc2 = AdBlockService(store2, tg2, self.clf, explicit_owner_id=None)
+        svc2.sync_bot_commands()
+        self.assertEqual(len(tg2.command_calls), 1)
+        self.assertIsNone(tg2.command_calls[0][1])
+
+        svc2.handle_business_connection(
+            {
+                "id": "bc_first",
+                "user": {"id": 88999, "first_name": "Admin"},
+                "user_chat_id": 88999,
+                "is_enabled": True,
+                "rights": {"can_reply": True, "can_delete_all_messages": True},
+            }
+        )
+        self.assertEqual(len(tg2.command_calls), 2)
+        self.assertEqual(tg2.command_calls[1][1], {"type": "chat", "chat_id": 88999})
+        self.assertIn("users", [c["command"] for c in tg2.command_calls[1][0]])
+
+        # Explicit owner configured: authorized friend connecting first must NOT get admin menu.
+        tmp3 = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp3.cleanup)
+        store3 = Store(Path(tmp3.name) / "explicit.db")
+        self.addCleanup(store3.close)
+        store3.add_allowed_user(20088, note="Friend", daily_llm_limit=-1)
+        tg3 = FakeTG()
+        svc3 = AdBlockService(store3, tg3, self.clf, explicit_owner_id=10001)
+        svc3.sync_bot_commands()
+        self.assertEqual(len(tg3.command_calls), 2)
+        self.assertEqual(tg3.command_calls[1][1], {"type": "chat", "chat_id": 10001})
+        svc3.handle_business_connection(
+            {
+                "id": "bc_friend",
+                "user": {"id": 20088, "first_name": "Friend"},
+                "user_chat_id": 20088,
+                "is_enabled": True,
+                "rights": {"can_reply": True, "can_delete_all_messages": True},
+            }
+        )
+        self.assertEqual(len(tg3.command_calls), 2)
+
+    def test_admin_rename_user_via_button_command_and_clear(self) -> None:
+        self.tg.chat_bios[50001] = {"id": 50001, "first_name": "Alice", "username": "alice_demo", "bio": ""}
+        self.svc.handle_bot_message(
+            {"chat": {"id": 10001, "type": "private"}, "from": {"id": 10001}, "text": "/adduser 50001 旧名字"}
+        )
+        rec = self.store.get_allowed_user(50001)
+        assert rec is not None
+        self.assertEqual(rec["note"], "旧名字")
+
+        # 1. /users panel renders edit button with current note
+        self.tg.sent_messages.clear()
+        self.svc.handle_bot_message(
+            {"chat": {"id": 10001, "type": "private"}, "from": {"id": 10001}, "text": "/users"}
+        )
+        kb = self.tg.sent_messages[-1]["reply_markup"]["inline_keyboard"]
+        cb_map = {btn["callback_data"]: btn["text"] for row in kb for btn in row}
+        self.assertIn("renameuser_p:50001", cb_map)
+        self.assertIn("旧名字", cb_map["renameuser_p:50001"])
+
+        # 2. Unauthorized friend cannot trigger rename callback or /renameuser
+        self.tg.callback_answers.clear()
+        self.svc.handle_callback_query(
+            {
+                "id": "cb_unauth_rn",
+                "from": {"id": 50001},
+                "data": "renameuser_p:50001",
+                "message": {"chat": {"id": 50001}, "message_id": 10},
+            }
+        )
+        self.assertIn("仅管理员", self.tg.callback_answers[-1][1])
+        self.svc.handle_bot_message(
+            {"chat": {"id": 50001, "type": "private"}, "from": {"id": 50001}, "text": "/renameuser 50001 越权改名"}
+        )
+        self.assertEqual(self.store.get_allowed_user(50001)["note"], "旧名字")  # type: ignore[index]
+
+        # 3. Admin taps edit button -> prompt with clear-note button -> replies new name -> updates DB & /users view
+        self.tg.edited_messages.clear()
+        self.svc.handle_callback_query(
+            {
+                "id": "cb_rn_1",
+                "from": {"id": 10001},
+                "data": "renameuser_p:50001",
+                "message": {"chat": {"id": 10001}, "message_id": 99},
+            }
+        )
+        prompt_msg = self.tg.edited_messages[-1]
+        self.assertIn("旧名字", prompt_msg["text"])
+        prompt_cbs = [btn["callback_data"] for row in prompt_msg["reply_markup"]["inline_keyboard"] for btn in row]
+        self.assertIn("clearnote_p:50001", prompt_cbs)
+        self.assertIn("nav:users", prompt_cbs)
+
+        self.tg.sent_messages.clear()
+        self.svc.handle_bot_message(
+            {"chat": {"id": 10001, "type": "private"}, "from": {"id": 10001}, "text": "  小喵  新备注 "}
+        )
+        self.assertEqual(self.store.get_allowed_user(50001)["note"], "小喵 新备注")  # type: ignore[index]
+        self.assertIn("小喵 新备注", self.tg.sent_messages[-1]["text"])
+        # Wizard state is cleared so subsequent plain text does not rename again
+        self.svc.handle_bot_message(
+            {"chat": {"id": 10001, "type": "private"}, "from": {"id": 10001}, "text": "无关闲聊"}
+        )
+        self.assertEqual(self.store.get_allowed_user(50001)["note"], "小喵 新备注")  # type: ignore[index]
+
+        # 4. Admin clears note via clearnote_p button -> falls back to TG display name
+        self.tg.edited_messages.clear()
+        self.svc.handle_callback_query(
+            {
+                "id": "cb_clr_1",
+                "from": {"id": 10001},
+                "data": "clearnote_p:50001",
+                "message": {"chat": {"id": 10001}, "message_id": 99},
+            }
+        )
+        self.assertEqual(self.store.get_allowed_user(50001)["note"], "")  # type: ignore[index]
+        kb_after_clr = self.tg.edited_messages[-1]["reply_markup"]["inline_keyboard"]
+        cb_after_clr = {btn["callback_data"]: btn["text"] for row in kb_after_clr for btn in row}
+        self.assertIn("Alice", cb_after_clr["renameuser_p:50001"])
+
+        # 5. Admin renames and clears via /renameuser command
+        self.svc.handle_bot_message(
+            {"chat": {"id": 10001, "type": "private"}, "from": {"id": 10001}, "text": "/renameuser 50001 命令行改名"}
+        )
+        self.assertEqual(self.store.get_allowed_user(50001)["note"], "命令行改名")  # type: ignore[index]
+        self.svc.handle_bot_message(
+            {"chat": {"id": 10001, "type": "private"}, "from": {"id": 10001}, "text": "/renameuser 50001 -"}
+        )
+        self.assertEqual(self.store.get_allowed_user(50001)["note"], "")  # type: ignore[index]
+
+
+if __name__ == "__main__":
+    unittest.main()
