@@ -1513,6 +1513,74 @@ class AdBlockTests(unittest.TestCase):
         )
         self.assertEqual(self.store.get_allowed_user(50001)["note"], "")  # type: ignore[index]
 
+    def test_ad_nickname_greeting_instant_kill_and_clean_names_preserved(self) -> None:
+        # 1. Unmistakable ad display names saying "你好"/sticker -> 0-LLM instant delete + read + recycle entry
+        ad_names = [
+            "源头Ai产品/官Key 主页万人交流群",
+            "低价代充ChatGPT/Claude",
+            "TG群发拉人 | 24h客服",
+            "代 开 会 员",
+            "Ｃｈｅａｐ　ＵＳＤＴ　Ｓｈｏｐ",
+            "出售飞机老号 自动发卡",
+        ]
+        for idx, ad_name in enumerate(ad_names, start=1):
+            pid = 61000 + idx
+            mid = 7100 + idx
+            self.tg.chat_bios[pid] = {"id": pid, "first_name": ad_name, "bio": ""}
+            self.svc.handle_business_message(
+                {
+                    "business_connection_id": "bc_1",
+                    "message_id": mid,
+                    "chat": {"id": pid, "type": "private"},
+                    "from": {"id": pid, "first_name": ad_name},
+                    "text": "你好",
+                }
+            )
+            self.assertEqual(self.tg.deleted_batches[-1], ("bc_1", [mid]), msg=f"Failed to delete {ad_name}")
+        self.assertEqual(self.clf.calls, 0)
+
+        # 2. Spaced obfuscated / single-signal ad name greeting is NOT skipped as clean ham -> escalates to LLM
+        self.tg.chat_bios[62001] = {"id": 62001, "first_name": "信 息 直 达", "bio": ""}
+        self.clf.verdict = Verdict("spam", 0.92, "profile_bio_spam", "空格拆字营销昵称打招呼引流", used_llm=True)
+        self.svc.handle_business_message(
+            {
+                "business_connection_id": "bc_1",
+                "message_id": 7201,
+                "chat": {"id": 62001, "type": "private"},
+                "from": {"id": 62001, "first_name": "信 息 直 达"},
+                "text": "你好",
+            }
+        )
+        self.assertEqual(self.clf.calls, 1)
+        self.assertEqual(self.tg.deleted_batches[-1], ("bc_1", [7201]))
+
+        # 3. Normal human display names saying "你好" or sending sticker stay clean (0 LLM, 0 deletes)
+        clean_names = [
+            "发发",
+            "白 泽",
+            "𝙎𝙪𝙥𝙧𝙚𝙢𝙚",
+            "Tony Zhang",
+            "Peter Lee",
+            "张三 | 运维",
+        ]
+        del_before = len(self.tg.deleted_batches)
+        llm_before = self.clf.calls
+        for idx, cname in enumerate(clean_names, start=1):
+            pid = 63000 + idx
+            mid = 7300 + idx
+            self.tg.chat_bios[pid] = {"id": pid, "first_name": cname, "bio": ""}
+            self.svc.handle_business_message(
+                {
+                    "business_connection_id": "bc_1",
+                    "message_id": mid,
+                    "chat": {"id": pid, "type": "private"},
+                    "from": {"id": pid, "first_name": cname},
+                    "text": "你好",
+                }
+            )
+        self.assertEqual(len(self.tg.deleted_batches), del_before)
+        self.assertEqual(self.clf.calls, llm_before)
+
 
 if __name__ == "__main__":
     unittest.main()

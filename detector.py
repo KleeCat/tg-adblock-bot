@@ -8,6 +8,7 @@ import json
 import re
 import socket
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -29,12 +30,63 @@ HARD_BLACK_TERMS = (
     "代开会员", "低价飞机会员", "克隆会员",
     "同城约炮", "同城修车", "外围上门", "楼凤", "裸聊", "看片群", "幼女", "萝莉资源",
     "日结兼职", "抖音点赞日结", "刷单返利", "博彩", "百家乐", "包赢计划", "狗推",
+    "强拉协议", "群发拉人", "tg群发", "飞机群发", "银行卡四件套", "黑卡cvv",
 )
 
 PROFILE_REDIRECT_RE = re.compile(
-    r"(看我?简介|点我?头像|看置顶|简介有惊喜|主?页有福利|看个?人签?名)",
+    r"(看我?简介|点我?头像|看置顶|简介有惊喜|主?页有福利|看个?人签?名"
+    r"|看主?页|点主?页|进主?页|主?页进群|主?页有|主?页挂|主?页频道|主?页交流群|主?页万人"
+    r"|万人交流群|福利群|资源群|看片频道|吃瓜群|双向客服|双向联系)",
     re.IGNORECASE,
 )
+
+# Unmistakable commercial/spam phrases in Telegram display names -> 0-LLM instant delete
+NAME_INSTANT_AD_TERMS = (
+    "万人交流群", "主页进群", "看主页", "点主页", "进主页", "主页有福利", "主页福利",
+    "看简介", "点头像", "简介有惊喜", "简介进群",
+    "自动发卡", "发卡网", "自动发货", "24小时发卡", "24h发卡", "24小时自动发货",
+    "全球接码", "短信接码", "实名接码", "云接码",
+    "出售老号", "飞机老号", "协议号", "成品号", "直登号", "白号批发", "账号批发", "实名号",
+    "代开telegram", "代开tg", "代充会员", "低价代充", "低价代开", "官方直充", "官key", "开会员", "充会员",
+    "源头直供", "源头产品", "源头ai", "api批发", "中转api",
+    "诚招代理", "招收代理", "诚招合伙", "高薪诚聘",
+    "收u出u", "出u收u", "高价收u", "低价出u", "usdt承兑", "跑分车队",
+    "精准引流", "私域引流", "群发软件", "拉人软件", "强制拉人", "全自动拉人", "代发广告", "广告投放",
+    "刷粉涨粉", "真人刷粉", "买量推广", "海外推广",
+    "高防cdn", "低价机场", "便宜机场", "便宜节点", "高速节点",
+    "兼职日结", "一单一结", "在家赚钱", "免费领u", "空投领币",
+    "同城空降", "全国空降", "高端外围", "品茶约妹", "萝莉看片", "成人福利", "在线发牌", "棋牌代理", "体育包赔",
+)
+
+# Strong commercial/ad cues in display names (2+ hits, or 1+ hit paired with link/redirect/soft cue -> 0-LLM delete)
+NAME_STRONG_AD_TERMS = (
+    "广告", "引流", "推广", "群发", "拉人", "强拉", "代理",
+    "批发", "源头", "直供", "低价", "特价", "折扣", "秒发", "直充", "现货",
+    "出售", "出号", "收号", "卖号", "买号", "租号", "售号", "号商", "老号", "白号", "账号",
+    "会员", "卡密", "发卡", "出卡", "收卡", "卡商", "u商", "币商",
+    "代充", "代开", "代购", "代付", "接码", "实名", "搬砖", "换汇", "套现", "返佣", "返利", "贷款", "下款", "办证",
+    "交流群", "通知群", "中转群", "公群", "专群", "担保", "供需", "频道", "主页",
+    "小店", "商城", "商店", "机场", "梯子", "节点", "流量卡", "礼品卡",
+    "吃瓜", "看片", "外围", "空降", "茶艺", "约妹",
+    "兼职", "刷单", "刷粉", "涨粉", "菠菜", "棋牌",
+)
+
+# Softer business/promo hints: never blind-delete alone, but disable clean-greeting skip & force LLM review
+NAME_SOFT_AD_TERMS = (
+    "客服", "双向", "商务", "合作", "工作室", "福利", "资源", "高防", "专线", "接单", "招聘", "招人",
+)
+
+_NAME_U_TRADE_RE = re.compile(r"(?:收|出|换)u(?![a-z])", re.IGNORECASE)
+_NAME_ASCII_STRONG_AD_RE = re.compile(
+    r"\b(usdt|trx|shop|store|wholesale|reseller|promo|discount|cheap|vpn|cvv|otp)\b",
+    re.IGNORECASE,
+)
+_NAME_ASCII_SOFT_AD_RE = re.compile(
+    r"\b(vip|api|key|cdn|sms|market)\b",
+    re.IGNORECASE,
+)
+_SPACED_CJK_NAME_RE = re.compile(r"(?:[\u4e00-\u9fff][\s\u200b-\u200f]+){2,}[\u4e00-\u9fff]")
+_PROMO_SEP_RE = re.compile(r"[/|｜【】🔥💎👇💰⚡🔞✅]")
 
 SYSTEM_PROMPT = """你是 Telegram 个人账号「聊天自动化（Business Mode）」的私聊反垃圾与诈骗识别专家。
 你只审查「号主尚未回复过的陌生人冷启动私聊消息」。请结合发送者昵称、用户名、个人简介(bio)、隐藏实体(超链接/转发来源/按钮)、历史前几句上下文以及图片内容，精准判断这是否属于垃圾广告或诈骗引流。
@@ -42,7 +94,7 @@ SYSTEM_PROMPT = """你是 Telegram 个人账号「聊天自动化（Business Mod
 必须判定为 "spam"（高置信度 >= 0.85）的典型场景：
 1. 灰产/黑产/金融引流：跑分、洗钱/洗米、U商拉客、承兑车队、高仿假U、盗U授权链接、代开低价会员、轰炸/查档/社工库、账号买卖、群发拉人。
 2. 色情/博彩/违禁引流：招嫖/修车/茶艺/外围、色情看片频道/机器人引流、裸聊敲诈、网络赌博/百家乐/体育盘/带单返水。
-3. 个人简介引流号（极常见）：消息正文看似只有一句无意义的“你好/表情/符号/看简介”，但发送者的昵称或个人简介(bio)里明确挂着看片群、外围、跑分、代开、双向客服链接或营销广告。
+3. 昵称/简介挂广告的引流号（极常见，必须严打）：只要陌生人发送者的昵称（sender_name）或个人简介（sender_bio）里带有明显的商业广告、卖货、代充、官Key、账号交易、接码、发卡、招代理、群发、引流、进群/交流群/频道、主页引流、机场节点、灰产、色情、博彩或空格拆字营销等推广内容，即使对方发过来的消息正文只是一句“你好/在吗/hi/表情/贴纸/空消息”或普通搭讪，也必须直接以高置信度（>= 0.90）判定为 "spam"（category 填 "profile_bio_spam" 或 "promo_ad"），不要只判成 "suspicious" 或 "ham"。
 4. 诈骗与钓鱼：伪装 Telegram 官方安全中心/冻结通知骗点击链接或验证码、网赚刷单日结兼职、虚假空投领币海报/二维码图片、谐音字/拆字/异体字/Emoji拼字推广、从营销频道直接转发的广告软文。
 5. 联系人名片/投票/文件/外链引用引流（高频绕过手段）：陌生人冷启动直接发送联系人名片（contact）、投票（poll）、地点卡片（venue）或文件，若名片昵称/电话备注/vCard、投票标题选项、文件名或引用内容里包含产品推销、交流群、主页引流、客服、官Key/低价账号/代开/灰产/色情/博彩广告（如“源头Ai产品/官Key 主页万人交流群”），一律以高置信度（>= 0.92）判定为 "spam"。
 
@@ -267,12 +319,46 @@ def build_snippet(signals: dict[str, Any]) -> str:
     return " ".join(parts).strip() or f"[{signals['media_kind']}]"
 
 
+def _normalize_profile_text(raw: str) -> tuple[str, str]:
+    nfkc = unicodedata.normalize("NFKC", raw or "").lower()
+    compact = re.sub(r"[\s\u200b-\u200f\ufeff·•・._|/\\-]+", "", nfkc)
+    return nfkc, compact
+
+
+def _extract_profile_ad_signals(raw: str) -> tuple[list[str], list[str], list[str]]:
+    nfkc, compact = _normalize_profile_text(raw)
+    instant_hits = [t for t in HARD_BLACK_TERMS if t in compact]
+    for t in NAME_INSTANT_AD_TERMS:
+        if t in compact and t not in instant_hits:
+            instant_hits.append(t)
+
+    strong_hits: list[str] = [t for t in NAME_STRONG_AD_TERMS if t in compact]
+    for m in _NAME_U_TRADE_RE.finditer(compact):
+        tok = m.group(0)
+        if tok not in strong_hits:
+            strong_hits.append(tok)
+    for m in _NAME_ASCII_STRONG_AD_RE.finditer(nfkc):
+        tok = m.group(1).lower()
+        if tok not in strong_hits:
+            strong_hits.append(tok)
+
+    soft_hits: list[str] = [t for t in NAME_SOFT_AD_TERMS if t in compact]
+    for m in _NAME_ASCII_SOFT_AD_RE.finditer(nfkc):
+        tok = m.group(1).lower()
+        if tok not in soft_hits:
+            soft_hits.append(tok)
+
+    return instant_hits, strong_hits, soft_hits
+
+
 def fast_rule_check(signals: dict[str, Any], prior_context: list[str]) -> Verdict | None:
     text = signals["text"]
     extra_text = str(signals.get("extra_text") or "")
     bio = signals["sender_bio"]
     name = signals["sender_name"]
-    combined_lower = f"{name}\n{bio}\n{text}\n{extra_text}".lower()
+    name_nfkc, name_compact = _normalize_profile_text(name)
+    bio_nfkc, bio_compact = _normalize_profile_text(bio)
+    combined_lower = f"{name_nfkc}\n{bio_nfkc}\n{text}\n{extra_text}".lower()
 
     # 1. Stranger sending inline-button ad card via @PostBot / third-party inline bot
     if signals["via_bot"] and signals["inline_buttons"]:
@@ -281,6 +367,31 @@ def fast_rule_check(signals: dict[str, Any], prior_context: list[str]) -> Verdic
             confidence=0.97,
             category="promo_ad",
             reason_zh=f"陌生人通过 @{signals['via_bot']} 发送带按钮营销卡片",
+            used_llm=False,
+        )
+
+    # 1.5. Stranger whose display name itself carries unmistakable ad/promo content -> instant 0-LLM kill
+    name_instant, name_strong, name_soft = _extract_profile_ad_signals(name)
+    name_has_redirect = bool(
+        URL_OR_HANDLE_RE.search(name_nfkc)
+        or PROFILE_REDIRECT_RE.search(name_nfkc)
+        or PROFILE_REDIRECT_RE.search(name_compact)
+    )
+    if name_instant:
+        return Verdict(
+            verdict="spam",
+            confidence=0.95,
+            category="profile_bio_spam",
+            reason_zh=f"陌生人昵称含明确广告引流特征（{'/'.join(name_instant[:2])}）",
+            used_llm=False,
+        )
+    if len(name_strong) >= 2 or (len(name_strong) >= 1 and (name_has_redirect or bool(name_soft))):
+        tags = (name_strong + name_soft)[:2]
+        return Verdict(
+            verdict="spam",
+            confidence=0.93,
+            category="profile_bio_spam",
+            reason_zh=f"陌生人昵称含组合广告推广特征（{'/'.join(tags)}）",
             used_llm=False,
         )
 
@@ -302,7 +413,25 @@ def fast_rule_check(signals: dict[str, Any], prior_context: list[str]) -> Verdic
         )
 
     # 3. Pure short greeting with completely clean profile & no prior suspicious context -> defer without wasting LLM
-    profile_clean = not URL_OR_HANDLE_RE.search(f"{name} {bio}") and not matched_terms and not PROFILE_REDIRECT_RE.search(f"{name} {bio}")
+    bio_instant, bio_strong, bio_soft = _extract_profile_ad_signals(bio)
+    profile_nfkc = f"{name_nfkc} {bio_nfkc}"
+    profile_compact = f"{name_compact} {bio_compact}"
+    name_suspicious_style = bool(_SPACED_CJK_NAME_RE.search(name)) or (
+        len(name.strip()) >= 14 and bool(_PROMO_SEP_RE.search(name))
+    )
+    profile_clean = (
+        not URL_OR_HANDLE_RE.search(profile_nfkc)
+        and not PROFILE_REDIRECT_RE.search(profile_nfkc)
+        and not PROFILE_REDIRECT_RE.search(profile_compact)
+        and not matched_terms
+        and not name_instant
+        and not name_strong
+        and not name_soft
+        and not bio_instant
+        and not bio_strong
+        and not bio_soft
+        and not name_suspicious_style
+    )
     no_special_entities = (
         signals["media_kind"] in ("text", "sticker")
         and not signals.get("extra_text")
