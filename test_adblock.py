@@ -8,6 +8,7 @@ from typing import Any
 
 from db import LIMIT_BYOK_ONLY, Store
 from detector import (
+    OpenAIClassifier,
     Verdict,
     extract_signals,
     fast_rule_check,
@@ -1781,6 +1782,215 @@ class AdBlockTests(unittest.TestCase):
             }
         )
         self.assertEqual(self.svc._get_user_keywords(10001), [])
+
+    def test_checklist_custom_emoji_ad_and_edited_message_bypass(self) -> None:
+        def _emoji_ents(n: int) -> list[dict[str, Any]]:
+            return [
+                {"type": "custom_emoji", "offset": i, "length": 1, "custom_emoji_id": f"ce_{i}"}
+                for i in range(n)
+            ]
+
+        # 1. Forwarded checklist + 40 custom_emoji tile letters + @DemoSimShop_bot -> 0-LLM instant delete & auto-ban
+        pid1 = 88101
+        self.tg.chat_bios[pid1] = {"id": pid1, "first_name": "SenderX", "bio": ""}
+        checklist_spam_msg = {
+            "business_connection_id": "bc_1",
+            "message_id": 9001,
+            "chat": {"id": pid1, "type": "private"},
+            "from": {"id": pid1, "first_name": "SenderX", "is_premium": True},
+            "forward_origin": {
+                "type": "user",
+                "date": 1796818000,
+                "sender_user": {"id": 999001, "first_name": "SenderX"},
+            },
+            "checklist": {
+                "title": "你好，老板",
+                "title_entities": _emoji_ents(4),
+                "tasks": [
+                    {"id": 1, "text": "🔥实卡SIM", "text_entities": _emoji_ents(8)},
+                    {"id": 2, "text": "🔥批发零售", "text_entities": _emoji_ents(8)},
+                    {"id": 3, "text": "🔥全球漫游", "text_entities": _emoji_ents(8)},
+                    {"id": 4, "text": "🔥接打电话", "text_entities": _emoji_ents(8)},
+                    {"id": 5, "text": "购 @DemoSimShop_bot", "text_entities": _emoji_ents(4)},
+                ],
+            },
+        }
+        sig1 = extract_signals(checklist_spam_msg, {"full_name": "SenderX", "username": None, "bio": ""})
+        self.assertEqual(sig1["media_kind"], "checklist")
+        self.assertEqual(sig1["custom_emoji_count"], 40)
+        self.assertEqual(sig1["forward_info"], "user:SenderX")
+        self.assertIsNotNone(sig1["checklist_info"])
+        self.assertEqual(sig1["checklist_info"]["task_count"], 5)
+        self.assertEqual(sig1["checklist_info"]["custom_emoji_count"], 40)
+        self.assertIn("核对清单:", sig1["extra_text"])
+        self.assertIn("@DemoSimShop_bot", sig1["extra_text"])
+
+        self.svc.handle_business_message(checklist_spam_msg)
+        self.assertEqual(self.clf.calls, 0)
+        self.assertEqual(self.tg.deleted_batches[-1], ("bc_1", [9001]))
+        self.assertEqual(self.store.get_peer(10001, pid1)["status"], "blocked")
+        entries1 = self.store.list_recent_recycle(10001)
+        self.assertIn("核对清单:", entries1[0]["content_summary"])
+
+        # 2. Forwarded checklist + plain text @DemoShop_bot (0 custom_emoji) -> 0-LLM instant delete
+        pid2 = 88102
+        self.tg.chat_bios[pid2] = {"id": pid2, "first_name": "ForwardAd", "bio": ""}
+        checklist_handle_msg = {
+            "business_connection_id": "bc_1",
+            "message_id": 9002,
+            "chat": {"id": pid2, "type": "private"},
+            "from": {"id": pid2, "first_name": "ForwardAd"},
+            "forward_origin": {"type": "hidden_user", "date": 1796818100, "sender_user_name": "PromoChannel"},
+            "checklist": {
+                "title": "新品清单",
+                "tasks": [{"id": 1, "text": "下单联系 @DemoShop_bot"}],
+            },
+        }
+        sig2 = extract_signals(checklist_handle_msg)
+        self.assertEqual(sig2["forward_info"], "hidden_user:PromoChannel")
+        self.svc.handle_business_message(checklist_handle_msg)
+        self.assertEqual(self.clf.calls, 0)
+        self.assertEqual(self.tg.deleted_batches[-1], ("bc_1", [9002]))
+
+        # 3. Clean non-forwarded checklist (even mentioning YouTube) is NOT bypassed by whitelist nor Layer-1 killed -> LLM reviews it
+        pid3 = 88103
+        self.tg.chat_bios[pid3] = {"id": pid3, "first_name": "Colleague", "bio": ""}
+        work_checklist_msg = {
+            "business_connection_id": "bc_1",
+            "message_id": 9003,
+            "chat": {"id": pid3, "type": "private"},
+            "from": {"id": pid3, "first_name": "Colleague"},
+            "checklist": {
+                "title": "本周剪辑待办",
+                "tasks": [
+                    {"id": 1, "text": "整理 YouTube 字幕时间轴", "text_entities": _emoji_ents(2)},
+                    {"id": 2, "text": "核对片尾片花"},
+                ],
+            },
+        }
+        sig3 = extract_signals(work_checklist_msg)
+        self.assertIsNone(fast_rule_check(sig3, []))
+        del_before3 = len(self.tg.deleted_batches)
+        self.clf.verdict = Verdict("ham", 0.91, "normal", "正常协作核对清单", used_llm=True)
+        self.svc.handle_business_message(work_checklist_msg)
+        self.assertEqual(self.clf.calls, 1)
+        self.assertEqual(len(self.tg.deleted_batches), del_before3)
+
+        # Verify OpenAIClassifier includes structured "checklist" field in prompt JSON
+        captured_bodies: list[dict[str, Any]] = []
+
+        class InspectClassifier(OpenAIClassifier):
+            def _post_chat_completions(self, body: dict[str, Any], timeout: float = 18.0) -> dict[str, Any]:
+                captured_bodies.append(body)
+                return {"choices": [{"message": {"content": '{"verdict":"ham","confidence":0.9,"category":"normal","reason_zh":"ok"}'}}]}
+
+        ic = InspectClassifier("https://example.invalid/v1", "sk-test-0000", "gpt-6.2-sol")
+        ic.classify(sig3, [])
+        self.assertIn('"checklist": {', str(captured_bodies[0]["messages"][1]["content"]))
+
+        # 4a. Forwarded regular message with 16 custom_emoji -> 0-LLM instant delete
+        pid4a = 88104
+        self.tg.chat_bios[pid4a] = {"id": pid4a, "first_name": "TileSpam", "bio": ""}
+        self.svc.handle_business_message(
+            {
+                "business_connection_id": "bc_1",
+                "message_id": 9004,
+                "chat": {"id": pid4a, "type": "private"},
+                "from": {"id": pid4a, "first_name": "TileSpam"},
+                "forward_origin": {"type": "user", "date": 1796818200, "sender_user": {"id": 999002, "first_name": "Relay"}},
+                "text": "🔥🔥🔥🔥🔥🔥🔥🔥🔥🔥🔥🔥🔥🔥🔥🔥",
+                "entities": _emoji_ents(16),
+            }
+        )
+        self.assertEqual(self.clf.calls, 1)
+        self.assertEqual(self.tg.deleted_batches[-1], ("bc_1", [9004]))
+
+        # 4b. Normal greeting "你好" with 2 custom_emoji -> clean pass (0 deletes, 0 LLM)
+        pid4b = 88105
+        self.tg.chat_bios[pid4b] = {"id": pid4b, "first_name": "NormalUser", "bio": ""}
+        del_before4b = len(self.tg.deleted_batches)
+        self.svc.handle_business_message(
+            {
+                "business_connection_id": "bc_1",
+                "message_id": 9005,
+                "chat": {"id": pid4b, "type": "private"},
+                "from": {"id": pid4b, "first_name": "NormalUser"},
+                "text": "你好",
+                "entities": _emoji_ents(2),
+            }
+        )
+        self.assertEqual(self.clf.calls, 1)
+        self.assertEqual(len(self.tg.deleted_batches), del_before4b)
+
+        # 5. Checklist title_entities and tasks[].text_entities text_link URLs extracted into hidden_urls
+        sig5 = extract_signals(
+            {
+                "from": {"id": 88106, "first_name": "LinkChecklist"},
+                "checklist": {
+                    "title": "点这里",
+                    "title_entities": [{"type": "text_link", "offset": 0, "length": 3, "url": "https://t.me/demo_title_link"}],
+                    "tasks": [
+                        {
+                            "id": 1,
+                            "text": "下单入口",
+                            "text_entities": [{"type": "text_link", "offset": 0, "length": 4, "url": "https://t.me/demo_task_link"}],
+                        }
+                    ],
+                },
+            }
+        )
+        self.assertIn("https://t.me/demo_title_link", sig5["hidden_urls"])
+        self.assertIn("https://t.me/demo_task_link", sig5["hidden_urls"])
+
+        # 6. Unknown future Telegram message payload key -> media_kind="unknown:<key>", text extracted (never empty)
+        sig6 = extract_signals(
+            {
+                "from": {"id": 88107, "first_name": "FutureBot"},
+                "future_card": {
+                    "title": "新品优惠卡",
+                    "items": [{"text": "联系 @DemoFuture_bot"}],
+                },
+            }
+        )
+        self.assertEqual(sig6["media_kind"], "unknown:future_card")
+        self.assertIn("未知载荷(future_card)", sig6["extra_text"])
+        self.assertIn("新品优惠卡", sig6["extra_text"])
+        self.assertIn("@DemoFuture_bot", sig6["extra_text"])
+
+        # 7. edited_business_message: stranger sends "你好" first, then edits same msg_id into spam -> re-scanned & deleted, count not inflated
+        pid7 = 88108
+        self.tg.chat_bios[pid7] = {"id": pid7, "first_name": "EditSpammer", "bio": ""}
+        del_before7 = len(self.tg.deleted_batches)
+        self.svc.handle_update(
+            {
+                "business_message": {
+                    "business_connection_id": "bc_1",
+                    "message_id": 9007,
+                    "chat": {"id": pid7, "type": "private"},
+                    "from": {"id": pid7, "first_name": "EditSpammer"},
+                    "text": "你好",
+                }
+            }
+        )
+        self.assertEqual(len(self.tg.deleted_batches), del_before7)
+        self.assertEqual(self.store.get_peer(10001, pid7)["incoming_count"], 1)
+
+        self.clf.verdict = Verdict("spam", 0.95, "promo_ad", "编辑后替换为推销广告", used_llm=True)
+        self.svc.handle_update(
+            {
+                "edited_business_message": {
+                    "business_connection_id": "bc_1",
+                    "message_id": 9007,
+                    "chat": {"id": pid7, "type": "private"},
+                    "from": {"id": pid7, "first_name": "EditSpammer"},
+                    "text": "低价出售官Key，加主页频道领取",
+                }
+            }
+        )
+        self.assertEqual(self.clf.calls, 2)
+        self.assertEqual(self.tg.deleted_batches[-1], ("bc_1", [9007]))
+        self.assertEqual(self.store.get_peer(10001, pid7)["incoming_count"], 1)
+        self.assertEqual(self.store.get_peer(10001, pid7)["status"], "blocked")
 
 
 if __name__ == "__main__":

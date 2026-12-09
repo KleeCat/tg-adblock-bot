@@ -262,11 +262,13 @@ class Store:
         message_id: int,
         snippet: str,
         max_window: int = 8,
+        *,
+        increment_count: bool = True,
     ) -> dict[str, Any]:
         now = int(time.time())
         with self._lock, self._conn:
             peer = self.get_peer(owner_user_id, peer_id)
-            cnt = int(peer["incoming_count"]) + 1
+            cnt = int(peer["incoming_count"]) + (1 if increment_count else 0)
             msg_ids: list[int] = list(peer["pending_msg_ids"])
             if message_id not in msg_ids:
                 msg_ids.append(message_id)

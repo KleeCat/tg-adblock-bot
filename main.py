@@ -551,6 +551,8 @@ class AdBlockService:
             self.handle_business_connection(upd["business_connection"])
         elif "business_message" in upd:
             self.handle_business_message(upd["business_message"])
+        elif "edited_business_message" in upd:
+            self.handle_business_message(upd["edited_business_message"], is_edited=True)
         elif "callback_query" in upd:
             self.handle_callback_query(upd["callback_query"])
         elif "message" in upd:
@@ -590,7 +592,7 @@ class AdBlockService:
                 reply_markup={"inline_keyboard": [[{"text": "🎛️ 打开拦截控制台", "callback_data": "nav:status"}]]},
             )
 
-    def handle_business_message(self, msg: dict[str, Any]) -> None:
+    def handle_business_message(self, msg: dict[str, Any], *, is_edited: bool = False) -> None:
         chat = msg.get("chat") or {}
         if chat.get("type") != "private":
             return
@@ -633,7 +635,8 @@ class AdBlockService:
             LOG.info("Deleted message %s from blacklisted peer %s", msg_id, peer_id)
             return
 
-        if int(peer["incoming_count"]) >= self.cold_start_max_messages:
+        already_pending = msg_id in peer["pending_msg_ids"]
+        if not (is_edited and already_pending) and int(peer["incoming_count"]) >= self.cold_start_max_messages:
             return
 
         profile = self._get_peer_profile(owner_id, peer_id, sender)
@@ -645,6 +648,7 @@ class AdBlockService:
             msg_id,
             snippet,
             max_window=self.cold_start_max_messages + 2,
+            increment_count=not (is_edited and already_pending),
         )
 
         owner_keywords = self._get_user_keywords(owner_id)

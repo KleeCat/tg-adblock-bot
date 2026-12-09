@@ -114,7 +114,7 @@ SYSTEM_PROMPT = """你是 Telegram 个人账号「聊天自动化（Business Mod
 2. 色情/博彩/违禁引流：招嫖/修车/茶艺/外围、色情看片频道/机器人引流、裸聊敲诈、网络赌博/百家乐/体育盘/带单返水。
 3. 昵称/简介挂广告的引流号（仅限空壳打招呼或主动推销）：当陌生人发送者的昵称（sender_name）或个人简介（sender_bio）明确挂着商业卖货/代充/官Key/发卡/招代理/群发/引流/福利群/广告频道/灰产/色情/博彩/加密币承兑（如 UPAY USDT + 链接）或空格拆字营销，且对方发来的只是空壳打招呼（“你好/在吗/hi/表情/贴纸/空消息”）或向号主推销拉客时，必须直接以高置信度（>= 0.90）判定为 "spam"（category 填 "profile_bio_spam" 或 "promo_ad"）。注意：若对方正文是在向号主求购/询价/谈具体业务，不属于此条，请按下方 "ham" 规则放行。
 4. 诈骗与钓鱼：伪装 Telegram 官方安全中心/冻结通知骗点击链接或验证码、网赚刷单日结兼职、虚假空投领币海报/二维码图片、谐音字/拆字/异体字/Emoji拼字推广、从营销频道直接转发的广告软文。
-5. 联系人名片/投票/文件/外链引用引流（高频绕过手段）：陌生人冷启动直接发送联系人名片（contact）、投票（poll）、地点卡片（venue）或文件，若名片昵称/电话备注/vCard、投票标题选项、文件名或引用内容里包含产品推销、交流群、主页引流、客服、官Key/低价账号/代开/灰产/色情/博彩广告（如“源头Ai产品/官Key 主页万人交流群”），一律以高置信度（>= 0.92）判定为 "spam"。
+5. 核对清单/自定义表情拼字/联系人名片/投票/文件引流（高频绕过手段）：陌生人冷启动发送或转发核对清单（checklist）、联系人名片（contact）、投票（poll）、地点卡片（venue）或文件，若清单标题/任务项、名片昵称/电话备注/vCard、投票标题选项、文件名或引用内容里包含商品批发零售、实卡/SIM/eSIM、官Key/低价账号/代开/灰产/色情/博彩、交流群、主页引流或 @xxx_bot 购买入口，或者使用大量自定义表情（custom_emoji_count 较高，用于在 Telegram 中拼字/红色高亮文字绕过纯文本过滤，文本里常表现为占位 emoji），一律以高置信度（>= 0.92）判定为 "spam"（category 填 "promo_ad"），绝不能因看不到拼字内容而当成空消息放行。
 
 判定为 "suspicious"（置信度 0.55 - 0.81）的场景：
 - 典型的疑似杀猪盘莫名搭讪（如毫无根据地认错人：“李总最近忙啥呢？”“你是林姐推荐的设计师吗？”“可以认识一下交个朋友吗”），尚无外链但也无真实业务上下文。
@@ -167,21 +167,98 @@ class Verdict:
     used_llm: bool = False
 
 
+_KNOWN_MSG_KEYS = frozenset(
+    {
+        "message_id",
+        "message_thread_id",
+        "business_connection_id",
+        "from",
+        "sender_chat",
+        "sender_boost_count",
+        "sender_business_bot",
+        "date",
+        "edit_date",
+        "chat",
+        "forward_origin",
+        "forward_from",
+        "forward_from_chat",
+        "forward_from_message_id",
+        "forward_signature",
+        "forward_sender_name",
+        "forward_date",
+        "is_topic_message",
+        "is_automatic_forward",
+        "reply_to_message",
+        "external_reply",
+        "reply_to_story",
+        "quote",
+        "via_bot",
+        "has_protected_content",
+        "is_from_offline",
+        "media_group_id",
+        "author_signature",
+        "text",
+        "entities",
+        "link_preview_options",
+        "effect_id",
+        "caption",
+        "caption_entities",
+        "show_caption_above_media",
+        "has_media_spoiler",
+        "reply_markup",
+        "new_chat_members",
+        "left_chat_member",
+        "new_chat_title",
+        "checklist",
+        "checklist_tasks_added",
+        "checklist_tasks_done",
+        "sticker",
+        "video",
+        "animation",
+        "document",
+        "audio",
+        "voice",
+        "video_note",
+        "photo",
+        "contact",
+        "poll",
+        "venue",
+        "location",
+        "story",
+        "paid_media",
+        "game",
+        "invoice",
+        "giveaway",
+        "giveaway_winners",
+        "dice",
+    }
+)
+
+
 def extract_signals(msg: dict[str, Any], peer_profile: dict[str, Any] | None = None) -> dict[str, Any]:
     text = str(msg.get("text") or msg.get("caption") or "").strip()
-    entities = list(msg.get("entities") or []) + list(msg.get("caption_entities") or [])
 
     hidden_urls: list[str] = []
     entity_types: list[str] = []
     custom_emoji_count = 0
-    for ent in entities:
-        etype = str(ent.get("type") or "")
-        if etype:
-            entity_types.append(etype)
-        if etype == "text_link" and ent.get("url"):
-            hidden_urls.append(str(ent["url"]))
-        elif etype == "custom_emoji":
-            custom_emoji_count += 1
+
+    def _consume_entities(ents: Any) -> None:
+        nonlocal custom_emoji_count
+        if not isinstance(ents, list):
+            return
+        for ent in ents:
+            if not isinstance(ent, dict):
+                continue
+            etype = str(ent.get("type") or "")
+            if etype:
+                entity_types.append(etype)
+            if etype == "text_link" and ent.get("url"):
+                hidden_urls.append(str(ent["url"]))
+            elif etype == "custom_emoji":
+                custom_emoji_count += 1
+
+    _consume_entities(msg.get("entities"))
+    _consume_entities(msg.get("caption_entities"))
 
     fwd = msg.get("forward_origin")
     forward_info = None
@@ -190,6 +267,18 @@ def extract_signals(msg: dict[str, Any], peer_profile: dict[str, Any] | None = N
         if ftype == "channel" and isinstance(fwd.get("chat"), dict):
             ch = fwd["chat"]
             forward_info = f"channel:{ch.get('title', '')}(@{ch.get('username', '')})"
+        elif ftype == "chat" and isinstance(fwd.get("sender_chat"), dict):
+            ch = fwd["sender_chat"]
+            forward_info = f"chat:{ch.get('title', '')}(@{ch.get('username', '')})"
+        elif ftype == "user" and isinstance(fwd.get("sender_user"), dict):
+            su = fwd["sender_user"]
+            su_name = f"{str(su.get('first_name') or '').strip()} {str(su.get('last_name') or '').strip()}".strip()
+            su_un = str(su.get("username") or "").strip()
+            desc = f"{su_name} (@{su_un})".strip() if su_un else su_name
+            forward_info = f"user:{desc}" if desc else "user"
+        elif ftype == "hidden_user":
+            sun = str(fwd.get("sender_user_name") or "").strip()
+            forward_info = f"hidden_user:{sun}" if sun else "hidden_user"
         else:
             forward_info = str(ftype or "forwarded")
     elif msg.get("forward_from_chat") or msg.get("forward_from"):
@@ -222,13 +311,78 @@ def extract_signals(msg: dict[str, Any], peer_profile: dict[str, Any] | None = N
         chosen = candidates[-1] if candidates else msg["photo"][min(1, len(msg["photo"]) - 1)]
         photo_file_id = chosen.get("file_id")
     else:
-        for k in ("sticker", "video", "animation", "document", "voice", "video_note", "contact", "poll", "venue", "location", "story"):
+        for k in (
+            "checklist",
+            "checklist_tasks_added",
+            "sticker",
+            "video",
+            "animation",
+            "document",
+            "audio",
+            "voice",
+            "video_note",
+            "contact",
+            "poll",
+            "venue",
+            "location",
+            "story",
+            "paid_media",
+            "game",
+            "invoice",
+            "giveaway",
+            "dice",
+        ):
             if k in msg:
                 media_kind = k
                 break
 
     contact_info: dict[str, Any] | None = None
+    checklist_info: dict[str, Any] | None = None
     extra_parts: list[str] = []
+
+    cl = msg.get("checklist")
+    if isinstance(cl, dict):
+        cl_emoji_before = custom_emoji_count
+        cl_title = str(cl.get("title") or "").strip()
+        _consume_entities(cl.get("title_entities"))
+        cl_tasks: list[str] = []
+        for item in (cl.get("tasks") or [])[:30]:
+            if not isinstance(item, dict):
+                continue
+            t_text = str(item.get("text") or "").strip()
+            _consume_entities(item.get("text_entities"))
+            if t_text:
+                cl_tasks.append(t_text)
+        cl_emoji_count = custom_emoji_count - cl_emoji_before
+        checklist_info = {
+            "title": cl_title[:160],
+            "task_count": len(cl_tasks),
+            "tasks": [t[:160] for t in cl_tasks[:15]],
+            "custom_emoji_count": cl_emoji_count,
+        }
+        cl_segs: list[str] = []
+        if cl_title:
+            cl_segs.append(f"标题: {cl_title[:120]}")
+        if cl_tasks:
+            cl_segs.append(f"任务: {' | '.join(t[:100] for t in cl_tasks[:10])}")
+        if cl_emoji_count > 0:
+            cl_segs.append(f"含{cl_emoji_count}个自定义表情")
+        extra_parts.append(f"核对清单: {' ; '.join(cl_segs)}" if cl_segs else "核对清单(空)")
+
+    cta = msg.get("checklist_tasks_added")
+    if isinstance(cta, dict):
+        cta_tasks: list[str] = []
+        for item in (cta.get("tasks") or [])[:20]:
+            if not isinstance(item, dict):
+                continue
+            t_text = str(item.get("text") or "").strip()
+            _consume_entities(item.get("text_entities"))
+            if t_text:
+                cta_tasks.append(t_text)
+        if cta_tasks:
+            extra_parts.append(f"新增清单任务: {' | '.join(t[:100] for t in cta_tasks[:10])}")
+        else:
+            extra_parts.append("新增清单任务(空)")
 
     contact = msg.get("contact")
     if isinstance(contact, dict):
@@ -252,8 +406,15 @@ def extract_signals(msg: dict[str, Any], peer_profile: dict[str, Any] | None = N
     poll = msg.get("poll")
     if isinstance(poll, dict):
         q = str(poll.get("question") or "").strip()
-        opts = [str(o.get("text") or "").strip() for o in (poll.get("options") or []) if isinstance(o, dict)]
-        opts = [o for o in opts if o]
+        _consume_entities(poll.get("question_entities"))
+        opts: list[str] = []
+        for o in (poll.get("options") or [])[:10]:
+            if not isinstance(o, dict):
+                continue
+            _consume_entities(o.get("text_entities"))
+            ot = str(o.get("text") or "").strip()
+            if ot:
+                opts.append(ot)
         if q or opts:
             extra_parts.append(f"投票: {q} | 选项: {', '.join(opts[:6])}")
 
@@ -264,14 +425,49 @@ def extract_signals(msg: dict[str, Any], peer_profile: dict[str, Any] | None = N
         if vt or va:
             extra_parts.append(f"地点卡片: {vt} {va}".strip())
 
+    game = msg.get("game")
+    if isinstance(game, dict):
+        gt = str(game.get("title") or "").strip()
+        gd = str(game.get("description") or "").strip()
+        gx = str(game.get("text") or "").strip()
+        _consume_entities(game.get("text_entities"))
+        g_parts = [p[:120] for p in (gt, gd, gx) if p]
+        if g_parts:
+            extra_parts.append(f"游戏卡片: {' | '.join(g_parts)}")
+
+    invoice = msg.get("invoice")
+    if isinstance(invoice, dict):
+        it = str(invoice.get("title") or "").strip()
+        idsc = str(invoice.get("description") or "").strip()
+        i_parts = [p[:120] for p in (it, idsc) if p]
+        if i_parts:
+            extra_parts.append(f"账单卡片: {' | '.join(i_parts)}")
+
+    paid_media = msg.get("paid_media")
+    if isinstance(paid_media, dict):
+        stars = int(paid_media.get("star_count") or 0)
+        pm_texts: list[str] = []
+        for pm in (paid_media.get("paid_media") or [])[:6]:
+            if isinstance(pm, dict):
+                for fk in ("title", "caption", "text"):
+                    val = str(pm.get(fk) or "").strip()
+                    if val:
+                        pm_texts.append(val[:100])
+        pm_summary = f"付费媒体(star_count={stars})"
+        if pm_texts:
+            pm_summary += f": {' | '.join(pm_texts)}"
+        extra_parts.append(pm_summary)
+
     for mk in ("document", "video", "audio", "animation"):
         mobj = msg.get(mk)
         if isinstance(mobj, dict) and mobj.get("file_name"):
             extra_parts.append(f"文件名({mk}): {str(mobj['file_name'])[:120]}")
 
     quote = msg.get("quote")
-    if isinstance(quote, dict) and quote.get("text"):
-        extra_parts.append(f"引用内容: {str(quote['text']).strip()[:200]}")
+    if isinstance(quote, dict):
+        _consume_entities(quote.get("entities"))
+        if quote.get("text"):
+            extra_parts.append(f"引用内容: {str(quote['text']).strip()[:200]}")
 
     ext_reply = msg.get("external_reply")
     if isinstance(ext_reply, dict):
@@ -292,6 +488,39 @@ def extract_signals(msg: dict[str, Any], peer_profile: dict[str, Any] | None = N
         if isinstance(schat, dict) and (schat.get("title") or schat.get("username")):
             extra_parts.append(f"转发动态来源: {schat.get('title', '')}(@{schat.get('username', '')})")
 
+    if media_kind == "text" and not text and not extra_parts:
+        for k, v in msg.items():
+            if k in _KNOWN_MSG_KEYS or not isinstance(v, (dict, list)):
+                continue
+            media_kind = f"unknown:{k}"
+            collected: list[str] = []
+            unknown_str_keys = {"text", "title", "caption", "question", "description", "url", "username"}
+
+            def _walk_unknown(node: Any, depth: int = 0) -> None:
+                if depth > 4 or len(collected) >= 8:
+                    return
+                if isinstance(node, dict):
+                    for fk, fv in node.items():
+                        if isinstance(fv, list) and (fk == "entities" or fk.endswith("_entities")):
+                            _consume_entities(fv)
+                        elif fk in unknown_str_keys and isinstance(fv, str):
+                            s = fv.strip()
+                            if s and len(collected) < 8:
+                                collected.append(s[:120])
+                        elif isinstance(fv, (dict, list)):
+                            _walk_unknown(fv, depth + 1)
+                elif isinstance(node, list):
+                    for item in node[:20]:
+                        if isinstance(item, (dict, list)):
+                            _walk_unknown(item, depth + 1)
+
+            _walk_unknown(v)
+            if collected:
+                extra_parts.append(f"未知载荷({k}): {' | '.join(collected)}")
+            else:
+                extra_parts.append(f"未知载荷({k})")
+            break
+
     extra_text = "\n".join(extra_parts).strip()
 
     sender = msg.get("from") or msg.get("chat") or {}
@@ -305,6 +534,7 @@ def extract_signals(msg: dict[str, Any], peer_profile: dict[str, Any] | None = N
         "text": text,
         "extra_text": extra_text,
         "contact_info": contact_info,
+        "checklist_info": checklist_info,
         "hidden_urls": list(dict.fromkeys(hidden_urls))[:8],
         "entity_types": sorted(set(entity_types)),
         "custom_emoji_count": custom_emoji_count,
@@ -429,7 +659,16 @@ def fast_rule_check(
     name_nfkc, name_compact = _normalize_profile_text(name)
     bio_nfkc, bio_compact = _normalize_profile_text(bio)
     text_nfkc = unicodedata.normalize("NFKC", text or "").lower()
-    combined_lower = f"{name_nfkc}\n{bio_nfkc}\n{text_nfkc}\n{extra_text.lower()}"
+    extra_text_nfkc = unicodedata.normalize("NFKC", extra_text or "").lower()
+    combined_lower = f"{name_nfkc}\n{bio_nfkc}\n{text_nfkc}\n{extra_text_nfkc}"
+    msg_has_link_or_handle = bool(
+        signals["hidden_urls"]
+        or signals["inline_buttons"]
+        or URL_OR_HANDLE_RE.search(text_nfkc)
+        or URL_OR_HANDLE_RE.search(extra_text_nfkc)
+        or PROFILE_REDIRECT_RE.search(text_nfkc)
+        or PROFILE_REDIRECT_RE.search(extra_text_nfkc)
+    )
 
     # 1. Stranger sending inline-button ad card via @PostBot / third-party inline bot
     if signals["via_bot"] and signals["inline_buttons"]:
@@ -468,6 +707,34 @@ def fast_rule_check(
             used_llm=False,
         )
 
+    # 1.5. Checklist / custom_emoji tile-letter ad bypasses
+    if signals["media_kind"] in ("checklist", "checklist_tasks_added"):
+        if signals["custom_emoji_count"] >= 10:
+            return Verdict(
+                verdict="spam",
+                confidence=0.95,
+                category="promo_ad",
+                reason_zh=f"陌生人发送含大量自定义表情拼字的核对清单广告（{signals['custom_emoji_count']}个自定义表情）",
+                used_llm=False,
+            )
+        if bool(signals["forward_info"]) and msg_has_link_or_handle:
+            return Verdict(
+                verdict="spam",
+                confidence=0.95,
+                category="promo_ad",
+                reason_zh="陌生人转发带外链或引流账号的核对清单广告",
+                used_llm=False,
+            )
+
+    if signals["custom_emoji_count"] >= 15 and (bool(signals["forward_info"]) or msg_has_link_or_handle):
+        return Verdict(
+            verdict="spam",
+            confidence=0.94,
+            category="promo_ad",
+            reason_zh=f"陌生人冷启动使用大量自定义表情拼字并附带转发/引流信息（{signals['custom_emoji_count']}个）",
+            used_llm=False,
+        )
+
     # 2.5. Built-in streaming media + owner custom whitelist keywords:
     # Clean inquiry hitting whitelist keywords with no external link/forward/contact/button -> instant 0-LLM pass!
     text_has_promo_payload = bool(
@@ -475,6 +742,9 @@ def fast_rule_check(
         or signals["inline_buttons"]
         or signals["forward_info"]
         or signals.get("contact_info")
+        or signals.get("checklist_info")
+        or signals["media_kind"]
+        in ("checklist", "checklist_tasks_added", "poll", "contact", "venue", "game", "invoice", "paid_media")
         or signals["via_bot"]
         or URL_OR_HANDLE_RE.search(text_nfkc)
         or PROFILE_REDIRECT_RE.search(text_nfkc)
@@ -928,6 +1198,7 @@ class OpenAIClassifier:
             "is_premium": signals["is_premium"],
             "media_kind": signals["media_kind"],
             "contact_card": signals.get("contact_info"),
+            "checklist": signals.get("checklist_info"),
             "extra_payload_text": signals.get("extra_text") or "",
             "forward_info": signals["forward_info"],
             "via_bot": signals["via_bot"],

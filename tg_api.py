@@ -93,6 +93,7 @@ class TelegramClient:
                 "callback_query",
                 "business_connection",
                 "business_message",
+                "edited_business_message",
             ],
         }
         if offset is not None:
