@@ -1670,6 +1670,118 @@ class AdBlockTests(unittest.TestCase):
         card2_cbs = [btn["callback_data"] for row in card2["reply_markup"]["inline_keyboard"] for btn in row]
         self.assertIn(f"ban:{entry2_id}", card2_cbs)
 
+    def test_streaming_whitelist_and_per_user_custom_keywords_and_buyer_protection(self) -> None:
+        # 1. Built-in streaming media keywords pass at 0 LLM cost with 0 deletions (case-insensitive)
+        del_before = len(self.tg.deleted_batches)
+        llm_before = self.clf.calls
+        streaming_inquiries = [
+            "YTB 美区年付",
+            "请问油管家庭组还有位置吗",
+            "需要奈飞和 Spotify 拼车",
+            "Netflix 还有车位吗",
+            "Disney+ 年付怎么算",
+        ]
+        for idx, txt in enumerate(streaming_inquiries, start=1):
+            pid = 65000 + idx
+            self.tg.chat_bios[pid] = {"id": pid, "first_name": f"Buyer{idx}", "bio": ""}
+            self.svc.handle_business_message(
+                {
+                    "business_connection_id": "bc_1",
+                    "message_id": 8500 + idx,
+                    "chat": {"id": pid, "type": "private"},
+                    "from": {"id": pid, "first_name": f"Buyer{idx}"},
+                    "text": txt,
+                }
+            )
+        self.assertEqual(len(self.tg.deleted_batches), del_before)
+        self.assertEqual(self.clf.calls, llm_before)
+
+        # 2. Spammer mentioning YouTube WITH external link still goes to LLM and gets deleted!
+        self.tg.chat_bios[65101] = {"id": 65101, "first_name": "PromoBot", "bio": ""}
+        self.clf.verdict = Verdict("spam", 0.96, "promo_ad", "带外链推销流媒体发卡广告", used_llm=True)
+        self.svc.handle_business_message(
+            {
+                "business_connection_id": "bc_1",
+                "message_id": 8601,
+                "chat": {"id": 65101, "type": "private"},
+                "from": {"id": 65101, "first_name": "PromoBot"},
+                "text": "低价出售YouTube/Netflix会员 https://t.me/spam_faka",
+            }
+        )
+        self.assertEqual(self.clf.calls, llm_before + 1)
+        self.assertEqual(self.tg.deleted_batches[-1], ("bc_1", [8601]))
+
+        # 3. Industry-nickname user sending a substantive buyer inquiry is NOT 0-LLM killed (handed to LLM)
+        self.tg.chat_bios[65102] = {"id": 65102, "first_name": "Ai订阅定制账户 小程", "bio": ""}
+        self.clf.verdict = Verdict("ham", 0.9, "normal", "买家询货，非推销广告", used_llm=True)
+        del_mid = len(self.tg.deleted_batches)
+        self.svc.handle_business_message(
+            {
+                "business_connection_id": "bc_1",
+                "message_id": 8602,
+                "chat": {"id": 65102, "type": "private"},
+                "from": {"id": 65102, "first_name": "Ai订阅定制账户 小程"},
+                "text": "你有20xgemini的码",
+            }
+        )
+        self.assertEqual(self.clf.calls, llm_before + 2)
+        self.assertEqual(len(self.tg.deleted_batches), del_mid)
+
+        # 4. Per-user custom keywords via /addkw, interactive kw:add, kw:del, and user isolation
+        self.svc.handle_bot_message(
+            {"chat": {"id": 10001, "type": "private"}, "from": {"id": 10001}, "text": "/addkw 香港节点 节点 家宽"}
+        )
+        self.assertEqual(self.svc._get_user_keywords(10001), ["香港节点", "节点", "家宽"])
+        self.assertEqual(self.svc._get_user_keywords(20088), [])
+
+        # Even with a personal forwarding bot in bio, clean inquiry matching custom keyword passes at 0 LLM cost!
+        llm_now = self.clf.calls
+        self.tg.chat_bios[65103] = {"id": 65103, "first_name": "Aqua", "bio": "快速联系我👉🏻 @aqua4ward_bot"}
+        self.svc.handle_business_message(
+            {
+                "business_connection_id": "bc_1",
+                "message_id": 8603,
+                "chat": {"id": 65103, "type": "private"},
+                "from": {"id": 65103, "first_name": "Aqua"},
+                "text": "你好，需要一个香港节点",
+            }
+        )
+        self.assertEqual(self.clf.calls, llm_now)
+        self.assertEqual(len(self.tg.deleted_batches), del_mid)
+
+        # Interactive add + delete + clear
+        self.svc.handle_callback_query(
+            {
+                "id": "cb_kw_add",
+                "from": {"id": 10001},
+                "data": "kw:add",
+                "message": {"chat": {"id": 10001}, "message_id": 88},
+            }
+        )
+        self.svc.handle_bot_message(
+            {"chat": {"id": 10001, "type": "private"}, "from": {"id": 10001}, "text": "Gemini, Claude"}
+        )
+        self.assertIn("Gemini", self.svc._get_user_keywords(10001))
+        self.assertIn("Claude", self.svc._get_user_keywords(10001))
+        self.svc.handle_callback_query(
+            {
+                "id": "cb_kw_del",
+                "from": {"id": 10001},
+                "data": "kw:del:0",
+                "message": {"chat": {"id": 10001}, "message_id": 88},
+            }
+        )
+        self.assertNotIn("香港节点", self.svc._get_user_keywords(10001))
+        self.svc.handle_callback_query(
+            {
+                "id": "cb_kw_clear",
+                "from": {"id": 10001},
+                "data": "kw:clear",
+                "message": {"chat": {"id": 10001}, "message_id": 88},
+            }
+        )
+        self.assertEqual(self.svc._get_user_keywords(10001), [])
+
 
 if __name__ == "__main__":
     unittest.main()

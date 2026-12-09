@@ -5,6 +5,7 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 import html
+import json
 import logging
 import os
 from pathlib import Path
@@ -18,6 +19,7 @@ from typing import Any
 
 from db import LIMIT_BYOK_ONLY, Store
 from detector import (
+    DEFAULT_STREAMING_DISPLAY_LABELS,
     OpenAIClassifier,
     Verdict,
     build_snippet,
@@ -37,6 +39,7 @@ DEFAULT_BOT_COMMANDS: list[dict[str, str]] = [
     {"command": "recent", "description": "查看最近 10 条回收站拦截记录"},
     {"command": "whitelist", "description": "查看或管理白名单"},
     {"command": "blacklist", "description": "查看或管理黑名单"},
+    {"command": "keywords", "description": "查看或管理流媒体与自定义放行词"},
     {"command": "id", "description": "查看自己的 Telegram 数字 ID"},
 ]
 
@@ -47,6 +50,7 @@ ADMIN_BOT_COMMANDS: list[dict[str, str]] = [
     {"command": "whitelist", "description": "查看或管理白名单"},
     {"command": "blacklist", "description": "查看或管理黑名单"},
     {"command": "users", "description": "管理授权用户与共享配置"},
+    {"command": "keywords", "description": "查看或管理流媒体与自定义放行词"},
     {"command": "id", "description": "查看自己的 Telegram 数字 ID"},
 ]
 
@@ -218,6 +222,61 @@ class AdBlockService:
 
     def _set_auto_ban_enabled(self, owner_id: int, enabled: bool) -> None:
         self.store.set_kv(f"auto_ban_spam:{owner_id}", "1" if enabled else "0")
+
+    def _get_user_keywords(self, owner_id: int) -> list[str]:
+        raw = self.store.get_kv(f"whitelist_keywords:{owner_id}")
+        if not raw:
+            return []
+        try:
+            arr = json.loads(raw)
+        except Exception:
+            return []
+        if not isinstance(arr, list):
+            return []
+        out: list[str] = []
+        seen: set[str] = set()
+        for item in arr:
+            s = str(item or "").strip()[:32]
+            if s and s.lower() not in seen:
+                seen.add(s.lower())
+                out.append(s)
+        return out[:50]
+
+    def _set_user_keywords(self, owner_id: int, keywords: list[str]) -> list[str]:
+        clean: list[str] = []
+        seen: set[str] = set()
+        for item in keywords:
+            s = str(item or "").strip()[:32]
+            if s and s.lower() not in seen:
+                seen.add(s.lower())
+                clean.append(s)
+                if len(clean) >= 50:
+                    break
+        self.store.set_kv(f"whitelist_keywords:{owner_id}", json.dumps(clean, ensure_ascii=False))
+        return clean
+
+    def _add_user_keywords(self, owner_id: int, raw_text: str) -> tuple[list[str], list[str]]:
+        existing = self._get_user_keywords(owner_id)
+        seen = {k.lower() for k in existing}
+        tokens = [t.strip()[:32] for t in re.split(r"[\s,，、;；\n]+", raw_text or "") if t.strip()]
+        added: list[str] = []
+        for tok in tokens:
+            if tok.lower() in seen:
+                continue
+            if len(existing) + len(added) >= 50:
+                break
+            seen.add(tok.lower())
+            added.append(tok)
+        updated = self._set_user_keywords(owner_id, existing + added) if added else existing
+        return added, updated
+
+    def _remove_user_keywords(self, owner_id: int, raw_text: str) -> tuple[list[str], list[str]]:
+        existing = self._get_user_keywords(owner_id)
+        targets = {t.strip().lower() for t in re.split(r"[\s,，、;；\n]+", raw_text or "") if t.strip()}
+        removed = [k for k in existing if k.lower() in targets]
+        kept = [k for k in existing if k.lower() not in targets]
+        updated = self._set_user_keywords(owner_id, kept) if removed else existing
+        return removed, updated
 
     def _shares_admin_key(self, user_id: int) -> bool:
         if self.is_admin(user_id):
@@ -588,7 +647,10 @@ class AdBlockService:
             max_window=self.cold_start_max_messages + 2,
         )
 
-        verdict = fast_rule_check(signals, peer["recent_context"][:-1])
+        owner_keywords = self._get_user_keywords(owner_id)
+        if owner_keywords:
+            signals["owner_whitelist_keywords"] = owner_keywords
+        verdict = fast_rule_check(signals, peer["recent_context"][:-1], whitelist_keywords=owner_keywords)
         if verdict is None:
             clf, engine_kind = self._resolve_runtime_classifier(owner_id)
             if engine_kind == "shared":
@@ -854,6 +916,8 @@ class AdBlockService:
             )
         auto_ban = self._is_auto_ban_enabled(uid)
         auto_ban_desc = "🚫 已开启（秒删后自动拉黑）" if auto_ban else "⚪ 已关闭（仅秒删，需手动拉黑）"
+        user_kws = self._get_user_keywords(uid)
+        kw_desc = f"内置流媒体 + <b>{len(user_kws)}</b> 个自定义词"
         admin_lines = ""
         if self.is_admin(uid):
             admin_lines = "\n• /users — 管理授权用户（<code>/adduser</code> ID 备注、<code>/deluser</code> ID）"
@@ -864,23 +928,28 @@ class AdBlockService:
             f"• AI 识别通道：{engine_desc}\n"
             f"• 今日 AI 精判：<b>{quota_desc}</b>\n"
             f"• 广告自动屏蔽：{auto_ban_desc}\n"
+            f"• 白名单放行词：{kw_desc}\n"
             f"• 已秒删广告：<b>{st['deleted']}</b> 次 | 可疑提醒：<b>{st['flagged']}</b> 次\n"
             f"• 白名单人数：<b>{st['trusted']}</b> | 黑名单人数：<b>{st['blocked']}</b>\n\n"
             "<b>管理指令</b>：\n"
             "• /apikey — 配置/测试/清除自有 API Key（不占默认额度）\n"
+            "• /keywords — 管理流媒体与自定义白名单放行词\n"
             "• /recent — 查看最近 10 条回收站拦截记录\n"
             "• /whitelist — 查看或移出白名单（<code>/allow</code> ID 手动添加）\n"
             "• /blacklist — 查看或移出黑名单（<code>/ban</code> ID 手动添加）"
             f"{admin_lines}"
         )
         row2 = [
+            {"text": f"🏷️ 放行词 ({len(user_kws)})", "callback_data": "nav:keywords"},
             {
                 "text": "🚫 自动拉黑：开" if auto_ban else "⚪ 自动拉黑：关",
                 "callback_data": "toggle:autoban",
             },
-            {"text": "🔑 API 配置", "callback_data": "nav:apikey"},
         ]
-        row3 = [{"text": "🔄 刷新状态", "callback_data": "nav:status"}]
+        row3 = [
+            {"text": "🔑 API 配置", "callback_data": "nav:apikey"},
+            {"text": "🔄 刷新状态", "callback_data": "nav:status"},
+        ]
         if self.is_admin(uid):
             guest_count = len(self.store.list_allowed_users())
             row3.append({"text": f"👥 授权用户 ({guest_count})", "callback_data": "nav:users"})
@@ -1729,6 +1798,56 @@ class AdBlockService:
         )
         return text, {"inline_keyboard": kb}
 
+    def _build_keywords_view(self, uid: int, *, notice: str = "") -> tuple[str, dict[str, Any]]:
+        kws = self._get_user_keywords(uid)
+        builtin_str = " / ".join(DEFAULT_STREAMING_DISPLAY_LABELS)
+        lines = ["🏷️ <b>白名单放行关键词</b>"]
+        if notice:
+            lines.append(f"{notice}")
+        lines.append(
+            f"\n• <b>内置流媒体放行（默认生效）</b>：\n{html.escape(builtin_str)}"
+        )
+        if kws:
+            custom_str = " / ".join(f"<code>{html.escape(k)}</code>" for k in kws)
+            lines.append(f"\n• <b>你的自定义放行词（{len(kws)}/50）</b>：\n{custom_str}")
+        else:
+            lines.append("\n• <b>你的自定义放行词（0/50）</b>：<i>暂未添加</i>")
+        lines.append(
+            "\n<i>命中以上关键词且不含外链/卡片/灰产特征的陌生人询价消息将 0 Token 直接放行；"
+            "可用 <code>/addkw 词1 词2</code> 批量添加，或点下方按钮操作。</i>"
+        )
+        kb: list[list[dict[str, str]]] = [
+            [{"text": "➕ 添加放行词", "callback_data": "kw:add"}]
+        ]
+        if kws:
+            btn_row: list[dict[str, str]] = []
+            for idx, kw in enumerate(kws[:16]):
+                btn_row.append({"text": f"✖ {_short_label(kw, 10)}", "callback_data": f"kw:del:{idx}"})
+                if len(btn_row) == 2:
+                    kb.append(btn_row)
+                    btn_row = []
+            if btn_row:
+                kb.append(btn_row)
+            kb.append([{"text": "🗑️ 清空自定义词", "callback_data": "kw:clear"}])
+        kb.append(
+            [
+                {"text": "🔄 刷新", "callback_data": "nav:keywords"},
+                {"text": "⬅️ 返回控制台", "callback_data": "nav:status"},
+            ]
+        )
+        return "\n".join(lines), {"inline_keyboard": kb}
+
+    def _build_add_keywords_prompt(self) -> tuple[str, dict[str, Any]]:
+        text = (
+            "➕ <b>添加自定义白名单放行词</b>\n\n"
+            "请直接回复要放行的关键词，支持一次添加多个（用空格、逗号或换行分隔），例如：\n"
+            "<code>香港节点 节点 家宽 Gemini Claude</code>\n\n"
+            "<i>内置已默认放行油管 / YouTube / YTB / 奈飞 / Netflix / Spotify / Disney+ 等流媒体词。</i>\n"
+            "5 分钟内有效；发送 /cancel 或点下方按钮可取消。"
+        )
+        markup = {"inline_keyboard": [[{"text": "❌ 取消并返回", "callback_data": "nav:keywords"}]]}
+        return text, markup
+
     def handle_callback_query(self, cb: dict[str, Any]) -> None:
         cb_id = str(cb["id"])
         user = cb.get("from") or {}
@@ -1766,6 +1885,9 @@ class AdBlockService:
                 text, markup = self._build_blacklist_view(uid)
             elif raw_id == "recent":
                 text, markup = self._build_recent_view(uid)
+            elif raw_id == "keywords":
+                self._clear_wiz_state(uid)
+                text, markup = self._build_keywords_view(uid)
             elif raw_id == "users":
                 if not self.is_admin(uid):
                     self.tg.answer_callback_query(cb_id, "仅管理员可操作", show_alert=True)
@@ -1780,6 +1902,40 @@ class AdBlockService:
                 return
             changed = self._safe_edit(chat_id, message_id, text, reply_markup=markup)
             self.tg.answer_callback_query(cb_id, "" if changed else "已是最新状态")
+            return
+
+        if action == "kw":
+            if raw_id == "add":
+                self._set_wiz_state(uid, {"step": "add_keywords"})
+                text, markup = self._build_add_keywords_prompt()
+                self._safe_edit(chat_id, message_id, text, reply_markup=markup)
+                self.tg.answer_callback_query(cb_id, "请直接发送要添加的放行词")
+                return
+            if raw_id == "clear":
+                self._clear_wiz_state(uid)
+                self._set_user_keywords(uid, [])
+                text, markup = self._build_keywords_view(uid, notice="🗑️ 已清空全部自定义放行词（内置流媒体放行仍生效）。")
+                self._safe_edit(chat_id, message_id, text, reply_markup=markup)
+                self.tg.answer_callback_query(cb_id, "已清空自定义放行词")
+                return
+            if raw_id.startswith("del:"):
+                idx_s = raw_id.split(":", 1)[1]
+                kws = self._get_user_keywords(uid)
+                if not idx_s.isdigit() or int(idx_s) >= len(kws):
+                    text, markup = self._build_keywords_view(uid)
+                    self._safe_edit(chat_id, message_id, text, reply_markup=markup)
+                    self.tg.answer_callback_query(cb_id, "列表已刷新")
+                    return
+                removed_kw = kws.pop(int(idx_s))
+                self._set_user_keywords(uid, kws)
+                text, markup = self._build_keywords_view(
+                    uid,
+                    notice=f"✖ 已移除自定义放行词：<code>{html.escape(removed_kw)}</code>",
+                )
+                self._safe_edit(chat_id, message_id, text, reply_markup=markup)
+                self.tg.answer_callback_query(cb_id, f"已移除：{removed_kw[:16]}")
+                return
+            self.tg.answer_callback_query(cb_id)
             return
 
         if action == "apikey":
@@ -2221,6 +2377,16 @@ class AdBlockService:
                     explicit_m = "" if text.strip().lower() in SKIP_TOKENS else text.strip()
                     _ok, res_text, res_markup = self._complete_wizard_with_model(uid, st, explicit_m)
                     self._safe_send(chat_id, res_text, reply_markup=res_markup, disable_notification=False)
+                elif step == "add_keywords":
+                    self._clear_wiz_state(uid)
+                    added, _updated = self._add_user_keywords(uid, text)
+                    if added:
+                        added_str = " / ".join(f"<code>{html.escape(k)}</code>" for k in added)
+                        notice = f"✅ 已新增 {len(added)} 个放行词：{added_str}"
+                    else:
+                        notice = "ℹ️ 这些词已在列表中（或已达 50 个上限），未重复添加。"
+                    view_text, markup = self._build_keywords_view(uid, notice=notice)
+                    self._safe_send(chat_id, view_text, reply_markup=markup, disable_notification=False)
                 elif step == "rename_user":
                     if not self.is_admin(uid):
                         self._clear_wiz_state(uid)
@@ -2632,6 +2798,40 @@ class AdBlockService:
                 self._safe_send(chat_id, f"未找到授权用户 <code>{target_id}</code>，请先 <code>/adduser {target_id}</code>。", disable_notification=False)
         elif cmd == "/recent":
             view_text, markup = self._build_recent_view(uid)
+            self._safe_send(chat_id, view_text, reply_markup=markup, disable_notification=False)
+        elif cmd == "/keywords":
+            view_text, markup = self._build_keywords_view(uid)
+            self._safe_send(chat_id, view_text, reply_markup=markup, disable_notification=False)
+        elif cmd == "/addkw":
+            sp = text.split(maxsplit=1)
+            if len(sp) < 2 or not sp[1].strip():
+                self._safe_send(
+                    chat_id,
+                    "用法：<code>/addkw 词1 词2 ...</code>（空格或逗号分隔）\n"
+                    "例如：<code>/addkw 香港节点 节点 家宽 Gemini</code>",
+                    disable_notification=False,
+                )
+                return
+            added, _updated = self._add_user_keywords(uid, sp[1])
+            notice = (
+                f"✅ 已新增 {len(added)} 个放行词：" + " / ".join(f"<code>{html.escape(k)}</code>" for k in added)
+                if added
+                else "ℹ️ 这些词已在列表中（或已达 50 个上限）。"
+            )
+            view_text, markup = self._build_keywords_view(uid, notice=notice)
+            self._safe_send(chat_id, view_text, reply_markup=markup, disable_notification=False)
+        elif cmd == "/delkw":
+            sp = text.split(maxsplit=1)
+            if len(sp) < 2 or not sp[1].strip():
+                self._safe_send(chat_id, "用法：<code>/delkw 词1 词2 ...</code>", disable_notification=False)
+                return
+            removed, _updated = self._remove_user_keywords(uid, sp[1])
+            notice = (
+                f"✖ 已移除 {len(removed)} 个放行词：" + " / ".join(f"<code>{html.escape(k)}</code>" for k in removed)
+                if removed
+                else "ℹ️ 未在你的自定义放行词中找到对应项。"
+            )
+            view_text, markup = self._build_keywords_view(uid, notice=notice)
             self._safe_send(chat_id, view_text, reply_markup=markup, disable_notification=False)
         elif cmd == "/whitelist":
             view_text, markup = self._build_whitelist_view(uid)

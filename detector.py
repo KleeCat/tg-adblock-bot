@@ -88,13 +88,31 @@ _NAME_ASCII_SOFT_AD_RE = re.compile(
 _SPACED_CJK_NAME_RE = re.compile(r"(?:[\u4e00-\u9fff][\s\u200b-\u200f]+){2,}[\u4e00-\u9fff]")
 _PROMO_SEP_RE = re.compile(r"[/|｜【】🔥💎👇💰⚡🔞✅]")
 
+# Built-in streaming media whitelist terms (always allowed for clean non-link inquiries)
+DEFAULT_STREAMING_CN_TERMS = (
+    "油管", "奈飞", "网飞", "迪士尼", "声破天", "声田", "流媒体", "巴哈姆特", "动画疯",
+)
+_DEFAULT_STREAMING_ASCII_RE = re.compile(
+    r"(?<![a-z0-9])(youtube|ytb|netflix|spotify|disney\+|disneyplus|hbo|apple\s*tv\+?|apple\s*music|tidal|crunchyroll|prime\s*video)(?![a-z0-9])",
+    re.IGNORECASE,
+)
+DEFAULT_STREAMING_DISPLAY_LABELS = (
+    "油管", "YouTube", "YTB", "奈飞", "Netflix", "Spotify", "Disney+", "迪士尼", "HBO", "Apple TV", "Apple Music", "流媒体",
+)
+_SHORT_ICEBREAKER_RE = re.compile(
+    r"^[\s\u200b-\u200f]*(你好[呀啊吗嘛]?|您好[呀啊]?|哈喽[呀啊]?|嗨[呀啊]?|在吗|在不在|在嘛|在呢吗|忙吗|有人吗"
+    r"|大佬|老哥|老板|兄弟|哥们|朋友|早|早安|上午好|中午好|下午好|晚上好"
+    r"|hi|hello|hey|yo|👋|🤝|🙏|😊|😁|\?|？|。|\.)[\s!！?？~～.。👋🤝🙏😊]*$",
+    re.IGNORECASE,
+)
+
 SYSTEM_PROMPT = """你是 Telegram 个人账号「聊天自动化（Business Mode）」的私聊反垃圾与诈骗识别专家。
 你只审查「号主尚未回复过的陌生人冷启动私聊消息」。请结合发送者昵称、用户名、个人简介(bio)、隐藏实体(超链接/转发来源/按钮)、历史前几句上下文以及图片内容，精准判断这是否属于垃圾广告或诈骗引流。
 
 必须判定为 "spam"（高置信度 >= 0.85）的典型场景：
-1. 灰产/黑产/金融引流：跑分、洗钱/洗米、U商拉客、承兑车队、高仿假U、盗U授权链接、代开低价会员、轰炸/查档/社工库、账号买卖、群发拉人。
+1. 灰产/黑产/金融引流：跑分、洗钱/洗米、U商拉客、承兑车队、高仿假U、盗U授权链接、代开低价会员（指陌生人主动向号主兜售推销）、轰炸/查档/社工库、群发拉人。
 2. 色情/博彩/违禁引流：招嫖/修车/茶艺/外围、色情看片频道/机器人引流、裸聊敲诈、网络赌博/百家乐/体育盘/带单返水。
-3. 昵称/简介挂广告的引流号（极常见，必须严打）：只要陌生人发送者的昵称（sender_name）或个人简介（sender_bio）里带有明显的商业广告、卖货、代充、官Key、账号交易、接码、发卡、招代理、群发、引流、进群/交流群/频道、主页引流、机场节点、灰产、色情、博彩或空格拆字营销等推广内容，即使对方发过来的消息正文只是一句“你好/在吗/hi/表情/贴纸/空消息”或普通搭讪，也必须直接以高置信度（>= 0.90）判定为 "spam"（category 填 "profile_bio_spam" 或 "promo_ad"），不要只判成 "suspicious" 或 "ham"。
+3. 昵称/简介挂广告的引流号（仅限空壳打招呼或主动推销）：当陌生人发送者的昵称（sender_name）或个人简介（sender_bio）明确挂着商业卖货/代充/官Key/发卡/招代理/群发/引流/福利群/广告频道/灰产/色情/博彩/加密币承兑（如 UPAY USDT + 链接）或空格拆字营销，且对方发来的只是空壳打招呼（“你好/在吗/hi/表情/贴纸/空消息”）或向号主推销拉客时，必须直接以高置信度（>= 0.90）判定为 "spam"（category 填 "profile_bio_spam" 或 "promo_ad"）。注意：若对方正文是在向号主求购/询价/谈具体业务，不属于此条，请按下方 "ham" 规则放行。
 4. 诈骗与钓鱼：伪装 Telegram 官方安全中心/冻结通知骗点击链接或验证码、网赚刷单日结兼职、虚假空投领币海报/二维码图片、谐音字/拆字/异体字/Emoji拼字推广、从营销频道直接转发的广告软文。
 5. 联系人名片/投票/文件/外链引用引流（高频绕过手段）：陌生人冷启动直接发送联系人名片（contact）、投票（poll）、地点卡片（venue）或文件，若名片昵称/电话备注/vCard、投票标题选项、文件名或引用内容里包含产品推销、交流群、主页引流、客服、官Key/低价账号/代开/灰产/色情/博彩广告（如“源头Ai产品/官Key 主页万人交流群”），一律以高置信度（>= 0.92）判定为 "spam"。
 
@@ -102,7 +120,9 @@ SYSTEM_PROMPT = """你是 Telegram 个人账号「聊天自动化（Business Mod
 - 典型的疑似杀猪盘莫名搭讪（如毫无根据地认错人：“李总最近忙啥呢？”“你是林姐推荐的设计师吗？”“可以认识一下交个朋友吗”），尚无外链但也无真实业务上下文。
 
 必须判定为 "ham"（正常消息，绝不误伤）的场景：
-- 真实人类找号主谈具体事务（技术开发、开源项目、服务器/网络运维、正常朋友打招呼、熟人转介绍且说得出具体事项、正常发送 GitHub/文档链接或代码报错截图、正常对账沟通而非推销拉客）。
+1. **向号主求购/询价/咨询的真实买家或同行（重点防误杀）**：请严格区分「向号主买/问/求」与「向号主卖/推销/拉客」。只要对方是在向号主询问或求购具体服务/流媒体/节点/家宽/AI订阅（例如「你好，需要一个香港节点」「你有 20x gemini 的码吗」「YTB 美区年付」「请问油管/YouTube/奈飞/Netflix/Spotify 还有位置吗」「大佬家宽落地怎么上车」），且正文不含外链、频道推广、发卡网、招代理或群发推销话术，必须判定为 "ham"！即使发送者昵称带有行业词（如「Ai订阅定制账户 小程」），只要正文是在向号主询货或求购，也必须以正文意图为准判为 "ham"。
+2. **个人双向联系机器人不是广告引流**：Telegram 普通用户的个人简介（sender_bio）里只挂一个个人双向联系 bot（如「快速联系我 @xxx4ward_bot」「双向联系 @xxx_bot」「contact @xxxbot」）属于防私聊/防双向的常见正常设置，绝不能仅凭简介里挂着联系 bot 就判为 "profile_bio_spam" 或 "spam"。
+3. **常规正常沟通与号主放行词**：真实人类找号主谈具体事务（技术开发、开源项目、服务器/网络运维、正常朋友打招呼、熟人转介绍且说得出具体事项、正常发送 GitHub/文档链接或代码报错截图、正常对账沟通），或命中 `owner_whitelist_keywords` 的正常业务咨询，必须判为 "ham"。
 
 只输出严格符合要求的 JSON：
 {"verdict": "spam" | "suspicious" | "ham", "confidence": 0.0~1.0, "category": "black_market" | "porn_gambling" | "scam_phishing" | "promo_ad" | "profile_bio_spam" | "pig_butchering_bait" | "normal", "reason_zh": "25字以内的中文判定依据"}"""
@@ -351,14 +371,65 @@ def _extract_profile_ad_signals(raw: str) -> tuple[list[str], list[str], list[st
     return instant_hits, strong_hits, soft_hits
 
 
-def fast_rule_check(signals: dict[str, Any], prior_context: list[str]) -> Verdict | None:
+def match_whitelist_keywords(
+    text: str,
+    extra_keywords: list[str] | tuple[str, ...] | None = None,
+) -> list[str]:
+    if not text or not text.strip():
+        return []
+    nfkc = unicodedata.normalize("NFKC", text).lower()
+    hits: list[str] = []
+    for term in DEFAULT_STREAMING_CN_TERMS:
+        if term in nfkc and term not in hits:
+            hits.append(term)
+    for m in _DEFAULT_STREAMING_ASCII_RE.finditer(nfkc):
+        tok = m.group(1)
+        if tok not in hits:
+            hits.append(tok)
+    if extra_keywords:
+        for raw_kw in extra_keywords:
+            kw = unicodedata.normalize("NFKC", str(raw_kw or "")).strip()
+            if not kw:
+                continue
+            kw_low = kw.lower()
+            is_short_ascii = kw_low.isascii() and len(kw_low) <= 4 and kw_low.isalnum()
+            if is_short_ascii:
+                if re.search(rf"(?<![a-z0-9]){re.escape(kw_low)}(?![a-z0-9])", nfkc):
+                    if kw not in hits:
+                        hits.append(kw)
+            elif kw_low in nfkc:
+                if kw not in hits:
+                    hits.append(kw)
+    return hits
+
+
+def _is_greeting_or_icebreaker(signals: dict[str, Any]) -> bool:
+    text = str(signals.get("text") or "").strip()
+    extra_text = str(signals.get("extra_text") or "").strip()
+    media = str(signals.get("media_kind") or "text")
+    if media == "sticker" and not text:
+        return True
+    if not text and not extra_text:
+        return True
+    if text and (PURE_GREETING_RE.match(text) or _SHORT_ICEBREAKER_RE.match(text)):
+        return True
+    return False
+
+
+def fast_rule_check(
+    signals: dict[str, Any],
+    prior_context: list[str],
+    *,
+    whitelist_keywords: list[str] | tuple[str, ...] | None = None,
+) -> Verdict | None:
     text = signals["text"]
     extra_text = str(signals.get("extra_text") or "")
     bio = signals["sender_bio"]
     name = signals["sender_name"]
     name_nfkc, name_compact = _normalize_profile_text(name)
     bio_nfkc, bio_compact = _normalize_profile_text(bio)
-    combined_lower = f"{name_nfkc}\n{bio_nfkc}\n{text}\n{extra_text}".lower()
+    text_nfkc = unicodedata.normalize("NFKC", text or "").lower()
+    combined_lower = f"{name_nfkc}\n{bio_nfkc}\n{text_nfkc}\n{extra_text.lower()}"
 
     # 1. Stranger sending inline-button ad card via @PostBot / third-party inline bot
     if signals["via_bot"] and signals["inline_buttons"]:
@@ -370,32 +441,17 @@ def fast_rule_check(signals: dict[str, Any], prior_context: list[str]) -> Verdic
             used_llm=False,
         )
 
-    # 1.5. Stranger whose display name itself carries unmistakable ad/promo content -> instant 0-LLM kill
-    name_instant, name_strong, name_soft = _extract_profile_ad_signals(name)
-    name_has_redirect = bool(
-        URL_OR_HANDLE_RE.search(name_nfkc)
-        or PROFILE_REDIRECT_RE.search(name_nfkc)
-        or PROFILE_REDIRECT_RE.search(name_compact)
-    )
-    if name_instant:
+    # 2. Explicit black-market terms + link/handle/redirect (or hard-black term in sender name)
+    name_hard_black = [t for t in HARD_BLACK_TERMS if t in name_compact]
+    if name_hard_black:
         return Verdict(
             verdict="spam",
-            confidence=0.95,
+            confidence=0.96,
             category="profile_bio_spam",
-            reason_zh=f"陌生人昵称含明确广告引流特征（{'/'.join(name_instant[:2])}）",
-            used_llm=False,
-        )
-    if len(name_strong) >= 2 or (len(name_strong) >= 1 and (name_has_redirect or bool(name_soft))):
-        tags = (name_strong + name_soft)[:2]
-        return Verdict(
-            verdict="spam",
-            confidence=0.93,
-            category="profile_bio_spam",
-            reason_zh=f"陌生人昵称含组合广告推广特征（{'/'.join(tags)}）",
+            reason_zh=f"陌生人昵称命中高危灰产/违禁特征（{'/'.join(name_hard_black[:2])}）",
             used_llm=False,
         )
 
-    # 2. Explicit black-market terms + link/handle/redirect
     matched_terms = [t for t in HARD_BLACK_TERMS if t in combined_lower]
     has_link = bool(
         signals["hidden_urls"]
@@ -412,7 +468,58 @@ def fast_rule_check(signals: dict[str, Any], prior_context: list[str]) -> Verdic
             used_llm=False,
         )
 
-    # 3. Pure short greeting with completely clean profile & no prior suspicious context -> defer without wasting LLM
+    # 2.5. Built-in streaming media + owner custom whitelist keywords:
+    # Clean inquiry hitting whitelist keywords with no external link/forward/contact/button -> instant 0-LLM pass!
+    text_has_promo_payload = bool(
+        signals["hidden_urls"]
+        or signals["inline_buttons"]
+        or signals["forward_info"]
+        or signals.get("contact_info")
+        or signals["via_bot"]
+        or URL_OR_HANDLE_RE.search(text_nfkc)
+        or PROFILE_REDIRECT_RE.search(text_nfkc)
+    )
+    kw_hits = match_whitelist_keywords(text, whitelist_keywords)
+    if kw_hits and not text_has_promo_payload and not matched_terms:
+        return Verdict(
+            verdict="ham",
+            confidence=0.15,
+            category="normal",
+            reason_zh=f"命中白名单放行词（{'/'.join(kw_hits[:2])}）且无外链推销特征，直接放行",
+            used_llm=False,
+        )
+
+    # 3. Stranger whose display name itself carries unmistakable ad/promo content:
+    # Kill immediately at 0-LLM when greeting/icebreaking or sending promo payload;
+    # substantive clean inquiries still go to Layer 2 LLM so real buyers aren't mis-deleted.
+    name_instant, name_strong, name_soft = _extract_profile_ad_signals(name)
+    name_has_redirect = bool(
+        URL_OR_HANDLE_RE.search(name_nfkc)
+        or PROFILE_REDIRECT_RE.search(name_nfkc)
+        or PROFILE_REDIRECT_RE.search(name_compact)
+    )
+    greeting_or_promo = _is_greeting_or_icebreaker(signals) or text_has_promo_payload
+    if greeting_or_promo and name_instant:
+        return Verdict(
+            verdict="spam",
+            confidence=0.95,
+            category="profile_bio_spam",
+            reason_zh=f"陌生人昵称含明确广告引流特征（{'/'.join(name_instant[:2])}）",
+            used_llm=False,
+        )
+    if greeting_or_promo and (
+        len(name_strong) >= 2 or (len(name_strong) >= 1 and (name_has_redirect or bool(name_soft)))
+    ):
+        tags = (name_strong + name_soft)[:2]
+        return Verdict(
+            verdict="spam",
+            confidence=0.93,
+            category="profile_bio_spam",
+            reason_zh=f"陌生人昵称含组合广告推广特征（{'/'.join(tags)}）",
+            used_llm=False,
+        )
+
+    # 4. Pure short greeting with completely clean profile & no prior suspicious context -> defer without wasting LLM
     bio_instant, bio_strong, bio_soft = _extract_profile_ad_signals(bio)
     profile_nfkc = f"{name_nfkc} {bio_nfkc}"
     profile_compact = f"{name_compact} {bio_compact}"
@@ -830,6 +937,9 @@ class OpenAIClassifier:
             "prior_cold_start_messages": prior_context[:-1][-4:],
             "current_message_text": signals["text"],
         }
+        owner_kws = signals.get("owner_whitelist_keywords")
+        if owner_kws:
+            context_payload["owner_whitelist_keywords"] = list(owner_kws)[:50]
         user_text = "请审查以下陌生人私聊消息数据并输出 JSON 判定：\n" + json.dumps(
             context_payload, ensure_ascii=False, indent=2
         )
