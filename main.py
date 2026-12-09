@@ -66,6 +66,7 @@ TRUST_REASON_LABELS = {
     "cmd_allow": "指令加白",
     "manual_ban": "按钮拉黑",
     "cmd_ban": "指令拉黑",
+    "auto_spam_ban": "秒删自动拉黑",
     "cmd_reset": "已恢复默认",
     "btn_reset": "已恢复默认",
 }
@@ -211,6 +212,12 @@ class AdBlockService:
 
     def _is_byok_only(self, user_id: int) -> bool:
         return not self.is_admin(user_id) and self._daily_llm_limit_for(user_id) < 0
+
+    def _is_auto_ban_enabled(self, owner_id: int) -> bool:
+        return self.store.get_kv(f"auto_ban_spam:{owner_id}") != "0"
+
+    def _set_auto_ban_enabled(self, owner_id: int, enabled: bool) -> None:
+        self.store.set_kv(f"auto_ban_spam:{owner_id}", "1" if enabled else "0")
 
     def _shares_admin_key(self, user_id: int) -> bool:
         if self.is_admin(user_id):
@@ -660,6 +667,11 @@ class AdBlockService:
             deleted_ok = self._try_read_and_delete(cid, peer_id, ids_to_delete)
             if deleted_ok:
                 self.store.clear_pending_msg_ids(owner_id, peer_id)
+            auto_banned = False
+            if self._is_auto_ban_enabled(owner_id):
+                self.store.set_peer_status(owner_id, peer_id, "blocked", "auto_spam_ban")
+                auto_banned = True
+                LOG.info("Auto-blacklisted spam peer %s for owner %s", peer_id, owner_id)
             content_log = "\n".join(peer["recent_context"]) or snippet
             entry_id = self.store.add_recycle_entry(
                 owner_user_id=owner_id,
@@ -676,7 +688,16 @@ class AdBlockService:
                 deleted_msg_ids=ids_to_delete,
                 content_summary=content_log,
             )
-            self._notify_recycle_card(owner_chat_id, entry_id, verdict, signals, content_log, deleted_ok, len(ids_to_delete))
+            self._notify_recycle_card(
+                owner_chat_id,
+                entry_id,
+                verdict,
+                signals,
+                content_log,
+                deleted_ok,
+                len(ids_to_delete),
+                auto_banned=auto_banned,
+            )
         elif verdict.verdict in ("spam", "suspicious") and verdict.confidence >= self.suspicious_confidence:
             ids_candidate = list(peer["pending_msg_ids"]) or [msg_id]
             content_log = "\n".join(peer["recent_context"]) or snippet
@@ -724,12 +745,25 @@ class AdBlockService:
         content_log: str,
         deleted_ok: bool,
         msg_count: int,
+        *,
+        auto_banned: bool = False,
     ) -> None:
-        title = (
-            f"🗑️ <b>已秒删私聊广告</b>（共 {msg_count} 条）"
-            if deleted_ok
-            else "⚠️ <b>识别到私聊广告（删除未生效，请检查 5/5 权限）</b>"
-        )
+        if auto_banned:
+            title = (
+                f"🗑️ <b>已秒删私聊广告并自动拉黑</b>（共 {msg_count} 条）"
+                if deleted_ok
+                else "⚠️ <b>识别到私聊广告并已拉黑（删除未生效，请检查 5/5 权限）</b>"
+            )
+            auto_ban_line = "🚫 <b>自动屏蔽</b>：已加入黑名单，后续该账号消息将 0 Token 静默秒删。\n"
+            second_btn = {"text": "↩️ 取消拉黑", "callback_data": f"reset_e:{entry_id}"}
+        else:
+            title = (
+                f"🗑️ <b>已秒删私聊广告</b>（共 {msg_count} 条）"
+                if deleted_ok
+                else "⚠️ <b>识别到私聊广告（删除未生效，请检查 5/5 权限）</b>"
+            )
+            auto_ban_line = ""
+            second_btn = {"text": "🚫 永久拉黑此ID", "callback_data": f"ban:{entry_id}"}
         engine = "AI 精判" if verdict.used_llm else "特征快筛"
         cat_label = CATEGORY_LABELS.get(verdict.category, verdict.category)
         text = (
@@ -737,6 +771,7 @@ class AdBlockService:
             f"{self._format_peer_header(signals['sender_name'], signals['sender_username'], int(self.store.get_recycle_entry(entry_id)['peer_id']), signals['sender_bio'])}\n"
             f"🏷️ <b>类型</b>：{html.escape(cat_label)}（{engine} {int(verdict.confidence * 100)}%）\n"
             f"💡 <b>原因</b>：{html.escape(verdict.reason_zh)}\n"
+            f"{auto_ban_line}"
             f"📦 <b>回收站存档 #{entry_id}</b>：\n"
             f"<blockquote expandable>{html.escape(content_log[:1500])}</blockquote>"
         )
@@ -744,7 +779,7 @@ class AdBlockService:
             "inline_keyboard": [
                 [
                     {"text": "✅ 误拦加白", "callback_data": f"allow:{entry_id}"},
-                    {"text": "🚫 永久拉黑此ID", "callback_data": f"ban:{entry_id}"},
+                    second_btn,
                 ]
             ]
         }
@@ -817,6 +852,8 @@ class AdBlockService:
                 if c0.get("can_delete_all")
                 else "⚠️ 已连接（缺少删除收到的消息权限！）"
             )
+        auto_ban = self._is_auto_ban_enabled(uid)
+        auto_ban_desc = "🚫 已开启（秒删后自动拉黑）" if auto_ban else "⚪ 已关闭（仅秒删，需手动拉黑）"
         admin_lines = ""
         if self.is_admin(uid):
             admin_lines = "\n• /users — 管理授权用户（<code>/adduser</code> ID 备注、<code>/deluser</code> ID）"
@@ -826,6 +863,7 @@ class AdBlockService:
             f"• 聊天自动化状态：{conn_desc}\n"
             f"• AI 识别通道：{engine_desc}\n"
             f"• 今日 AI 精判：<b>{quota_desc}</b>\n"
+            f"• 广告自动屏蔽：{auto_ban_desc}\n"
             f"• 已秒删广告：<b>{st['deleted']}</b> 次 | 可疑提醒：<b>{st['flagged']}</b> 次\n"
             f"• 白名单人数：<b>{st['trusted']}</b> | 黑名单人数：<b>{st['blocked']}</b>\n\n"
             "<b>管理指令</b>：\n"
@@ -836,12 +874,16 @@ class AdBlockService:
             f"{admin_lines}"
         )
         row2 = [
+            {
+                "text": "🚫 自动拉黑：开" if auto_ban else "⚪ 自动拉黑：关",
+                "callback_data": "toggle:autoban",
+            },
             {"text": "🔑 API 配置", "callback_data": "nav:apikey"},
-            {"text": "🔄 刷新状态", "callback_data": "nav:status"},
         ]
+        row3 = [{"text": "🔄 刷新状态", "callback_data": "nav:status"}]
         if self.is_admin(uid):
             guest_count = len(self.store.list_allowed_users())
-            row2.append({"text": f"👥 授权用户 ({guest_count})", "callback_data": "nav:users"})
+            row3.append({"text": f"👥 授权用户 ({guest_count})", "callback_data": "nav:users"})
         markup = {
             "inline_keyboard": [
                 [
@@ -850,6 +892,7 @@ class AdBlockService:
                     {"text": f"🚫 黑名单 ({st['blocked']})", "callback_data": "nav:blacklist"},
                 ],
                 row2,
+                row3,
             ]
         }
         return text, markup
@@ -1702,6 +1745,17 @@ class AdBlockService:
         msg_obj = cb.get("message") or {}
         chat_id = int((msg_obj.get("chat") or {}).get("id") or 0)
         message_id = int(msg_obj.get("message_id") or 0)
+
+        if action == "toggle" and raw_id == "autoban":
+            new_val = not self._is_auto_ban_enabled(uid)
+            self._set_auto_ban_enabled(uid, new_val)
+            text, markup = self._build_status_view(uid)
+            self._safe_edit(chat_id, message_id, text, reply_markup=markup)
+            self.tg.answer_callback_query(
+                cb_id,
+                "已开启：秒删广告后自动拉黑屏蔽" if new_val else "已关闭：秒删后不再自动拉黑",
+            )
+            return
 
         if action == "nav":
             if raw_id == "status":

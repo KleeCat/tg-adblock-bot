@@ -1581,6 +1581,95 @@ class AdBlockTests(unittest.TestCase):
         self.assertEqual(len(self.tg.deleted_batches), del_before)
         self.assertEqual(self.clf.calls, llm_before)
 
+    def test_auto_ban_spam_silent_repeat_delete_and_per_user_toggle(self) -> None:
+        # 1. Default ON: high-confidence spam is deleted AND auto-blacklisted
+        self.tg.chat_bios[64001] = {"id": 64001, "first_name": "SpamBot", "bio": ""}
+        self.clf.verdict = Verdict("spam", 0.96, "promo_ad", "推广引流广告", used_llm=True)
+        self.svc.handle_business_message(
+            {
+                "business_connection_id": "bc_1",
+                "message_id": 8001,
+                "chat": {"id": 64001, "type": "private"},
+                "from": {"id": 64001, "first_name": "SpamBot"},
+                "text": "低价卖号加群领取",
+            }
+        )
+        self.assertEqual(self.clf.calls, 1)
+        self.assertEqual(self.tg.deleted_batches[-1], ("bc_1", [8001]))
+        peer = self.store.get_peer(10001, 64001)
+        self.assertEqual(peer["status"], "blocked")
+        self.assertEqual(peer["trust_reason"], "auto_spam_ban")
+        card = self.tg.sent_messages[-1]
+        self.assertIn("已秒删私聊广告并自动拉黑", card["text"])
+        card_cbs = [btn["callback_data"] for row in card["reply_markup"]["inline_keyboard"] for btn in row]
+        entry_id = self.store.list_recent_recycle(10001)[0]["id"]
+        self.assertIn(f"allow:{entry_id}", card_cbs)
+        self.assertIn(f"reset_e:{entry_id}", card_cbs)
+
+        # 2. Repeat messages (even 8 messages > cold_start_max_messages=6) are silently deleted with 0 LLM & 0 new cards
+        sent_before = len(self.tg.sent_messages)
+        for m in range(8002, 8010):
+            self.svc.handle_business_message(
+                {
+                    "business_connection_id": "bc_1",
+                    "message_id": m,
+                    "chat": {"id": 64001, "type": "private"},
+                    "from": {"id": 64001, "first_name": "SpamBot"},
+                    "text": f"继续骚扰 {m}",
+                }
+            )
+            self.assertEqual(self.tg.deleted_batches[-1], ("bc_1", [m]))
+        self.assertEqual(self.clf.calls, 1)
+        self.assertEqual(len(self.tg.sent_messages), sent_before)
+
+        # 3. /blacklist lists auto-blocked user with clear Chinese reason
+        self.svc.handle_bot_message(
+            {"chat": {"id": 10001, "type": "private"}, "from": {"id": 10001}, "text": "/blacklist"}
+        )
+        self.assertIn("秒删自动拉黑", self.tg.sent_messages[-1]["text"])
+
+        # 4. Tapping undo (reset_e) unblocks back to unknown
+        self.svc.handle_callback_query(
+            {
+                "id": "cb_undo_autoban",
+                "from": {"id": 10001},
+                "data": f"reset_e:{entry_id}",
+                "message": {"chat": {"id": 10001}, "message_id": 50},
+            }
+        )
+        self.assertEqual(self.store.get_peer(10001, 64001)["status"], "unknown")
+
+        # 5. Per-user toggle in /status disables auto-ban for owner 10001 without affecting friend 20088
+        self.store.add_allowed_user(20088, note="Friend", daily_llm_limit=10)
+        self.svc.handle_callback_query(
+            {
+                "id": "cb_toggle_off",
+                "from": {"id": 10001},
+                "data": "toggle:autoban",
+                "message": {"chat": {"id": 10001}, "message_id": 51},
+            }
+        )
+        self.assertFalse(self.svc._is_auto_ban_enabled(10001))
+        self.assertTrue(self.svc._is_auto_ban_enabled(20088))
+        self.assertIn("自动拉黑：关", str(self.tg.edited_messages[-1]["reply_markup"]))
+
+        self.tg.chat_bios[64002] = {"id": 64002, "first_name": "Spam2", "bio": ""}
+        self.svc.handle_business_message(
+            {
+                "business_connection_id": "bc_1",
+                "message_id": 8101,
+                "chat": {"id": 64002, "type": "private"},
+                "from": {"id": 64002, "first_name": "Spam2"},
+                "text": "低价卖号加群领取",
+            }
+        )
+        self.assertEqual(self.tg.deleted_batches[-1], ("bc_1", [8101]))
+        self.assertEqual(self.store.get_peer(10001, 64002)["status"], "unknown")
+        card2 = self.tg.sent_messages[-1]
+        entry2_id = self.store.list_recent_recycle(10001)[0]["id"]
+        card2_cbs = [btn["callback_data"] for row in card2["reply_markup"]["inline_keyboard"] for btn in row]
+        self.assertIn(f"ban:{entry2_id}", card2_cbs)
+
 
 if __name__ == "__main__":
     unittest.main()
