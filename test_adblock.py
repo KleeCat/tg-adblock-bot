@@ -8,6 +8,7 @@ from typing import Any
 
 from db import LIMIT_BYOK_ONLY, Store
 from detector import (
+    LLMResponseParseError,
     OpenAIClassifier,
     Verdict,
     extract_signals,
@@ -1991,6 +1992,154 @@ class AdBlockTests(unittest.TestCase):
         self.assertEqual(self.tg.deleted_batches[-1], ("bc_1", [9007]))
         self.assertEqual(self.store.get_peer(10001, pid7)["incoming_count"], 1)
         self.assertEqual(self.store.get_peer(10001, pid7)["status"], "blocked")
+
+    def test_llm_parse_error_retries_without_reasoning_and_distinguishes_alert(self) -> None:
+        import email.message
+        import io
+        import urllib.error
+
+        sig = extract_signals(
+            {
+                "from": {"id": 89101, "first_name": "Stranger"},
+                "text": "哥，我是ns人找车的",
+            }
+        )
+
+        # 1. HTTP 400 on json_schema + empty content on json_object+low -> drops reasoning_effort & enables temperature=0.0 -> succeeds
+        bodies_1: list[dict[str, Any]] = []
+
+        class FallbackOkClassifier(OpenAIClassifier):
+            def _post_chat_completions(self, body: dict[str, Any], timeout: float = 18.0) -> dict[str, Any]:
+                bodies_1.append(body)
+                if len(bodies_1) == 1:
+                    raise urllib.error.HTTPError(
+                        "https://api.deepseek.com/chat/completions",
+                        400,
+                        "Bad Request",
+                        email.message.Message(),
+                        io.BytesIO(b'{"error":{"message":"json_schema unsupported"}}'),
+                    )
+                if len(bodies_1) == 2:
+                    return {"choices": [{"message": {"content": ""}}]}
+                return {
+                    "choices": [
+                        {
+                            "message": {
+                                "content": '{"verdict": "ham", "confidence": 0.1, "category": "normal", "reason_zh": "正常聊天"}'
+                            }
+                        }
+                    ]
+                }
+
+        clf_ok = FallbackOkClassifier("https://api.deepseek.com", "sk-test-0000", "deepseek-flash", "low")
+        verdict = clf_ok.classify(sig, ["哥，我是ns人找车的"])
+        self.assertEqual(verdict.verdict, "ham")
+        self.assertEqual(len(bodies_1), 3)
+        self.assertEqual(bodies_1[1].get("reasoning_effort"), "low")
+        self.assertEqual(bodies_1[1].get("max_tokens"), 1536)
+        self.assertNotIn("reasoning_effort", bodies_1[2])
+        self.assertEqual(bodies_1[2].get("temperature"), 0.0)
+
+        # 2. Persistent empty/non-JSON output raises LLMResponseParseError after bounded retries
+        bodies_2: list[dict[str, Any]] = []
+
+        class AlwaysBadParseClassifier(OpenAIClassifier):
+            def _post_chat_completions(self, body: dict[str, Any], timeout: float = 18.0) -> dict[str, Any]:
+                bodies_2.append(body)
+                if len(bodies_2) <= 2:
+                    return {"choices": [{"message": {"content": ""}}]}
+                return {"choices": [{"message": {"content": "not json at all"}}]}
+
+        clf_bad = AlwaysBadParseClassifier("https://api.deepseek.com", "sk-test-0000", "deepseek-flash", "low")
+        with self.assertRaises(LLMResponseParseError) as ctx:
+            clf_bad.classify(sig, ["hello"])
+        self.assertIn(ctx.exception.reason, ("empty_content", "invalid_json"))
+        self.assertEqual(len(bodies_2), 3)
+
+        # 3. Notification text distinguishes shared parse error from HTTP 401 auth failure
+        next_err: list[Exception] = [LLMResponseParseError("empty_content", "empty response content")]
+
+        def factory(base_url: str, api_key: str, model: str, reasoning_effort: str = "") -> FakeClassifier:
+            return FakeClassifier(
+                base_url=base_url,
+                api_key=api_key,
+                model=model,
+                reasoning_effort=reasoning_effort,
+                probe_result=(True, "连通正常（25 ms）"),
+                raise_on_classify=next_err[0],
+            )
+
+        svc = AdBlockService(
+            self.store,
+            self.tg,
+            self.clf,  # type: ignore[arg-type]
+            classifier_factory=factory,
+            resolve_base_url_dns=False,
+        )
+        svc.handle_bot_message(
+            {
+                "chat": {"id": 10001, "type": "private"},
+                "from": {"id": 10001},
+                "message_id": 9101,
+                "text": "/setkey sk-admin-deepseek-test-1234 https://api.deepseek.com deepseek-flash",
+            }
+        )
+        svc.handle_bot_message(
+            {"chat": {"id": 10001, "type": "private"}, "from": {"id": 10001}, "text": "/adduser 40099 共享好友 共享"}
+        )
+        self.tg.chat_bios[40099] = {"id": 40099, "first_name": "SharedFriend", "username": "shared_f"}
+        svc.handle_business_connection(
+            {
+                "id": "bc_shared_parse",
+                "user": {"id": 40099, "first_name": "SharedFriend"},
+                "user_chat_id": 40099,
+                "is_enabled": True,
+                "rights": {"can_read_messages": True, "can_delete_all_messages": True},
+            }
+        )
+
+        # 3a. Shared LLMResponseParseError -> sends parse-error card (NOT "你的自有 API Key 调用失败")
+        self.tg.sent_messages.clear()
+        svc.handle_business_message(
+            {
+                "business_connection_id": "bc_shared_parse",
+                "message_id": 9102,
+                "chat": {"id": 89102, "type": "private"},
+                "from": {"id": 89102, "first_name": "StrangerA"},
+                "text": "低价出售官Key加群",
+            }
+        )
+        admin_notices = [m for m in self.tg.sent_messages if m["chat_id"] == 10001]
+        self.assertEqual(len(admin_notices), 1)
+        self.assertIn("AI 模型返回解析异常（非密钥故障）", admin_notices[0]["text"])
+        self.assertIn("共享通道响应解析异常(empty_content)", admin_notices[0]["text"])
+        self.assertNotIn("你的自有 API Key 调用失败", admin_notices[0]["text"])
+
+        # 3b. Reset cooldown via /seteffort -> HTTP 401 -> still sends "你的自有 API Key 调用失败"
+        svc.handle_bot_message(
+            {"chat": {"id": 10001, "type": "private"}, "from": {"id": 10001}, "text": "/seteffort low"}
+        )
+        next_err[0] = urllib.error.HTTPError(
+            "https://api.deepseek.com/chat/completions",
+            401,
+            "Unauthorized",
+            email.message.Message(),
+            None,
+        )
+        self.tg.sent_messages.clear()
+        svc.handle_business_message(
+            {
+                "business_connection_id": "bc_shared_parse",
+                "message_id": 9103,
+                "chat": {"id": 89103, "type": "private"},
+                "from": {"id": 89103, "first_name": "StrangerB"},
+                "text": "低价出售官Key加群",
+            }
+        )
+        auth_notices = [m for m in self.tg.sent_messages if m["chat_id"] == 10001]
+        self.assertEqual(len(auth_notices), 1)
+        self.assertIn("你的自有 API Key 调用失败", auth_notices[0]["text"])
+        self.assertIn("共享通道调用失败(HTTP 401)", auth_notices[0]["text"])
 
 
 if __name__ == "__main__":

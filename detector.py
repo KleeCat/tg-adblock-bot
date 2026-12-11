@@ -964,6 +964,14 @@ def validate_base_url(raw_url: str, *, resolve_dns: bool = True) -> tuple[bool, 
     return True, normalized
 
 
+class LLMResponseParseError(ValueError):
+    """Raised when an LLM HTTP 200 response cannot be parsed into a valid Verdict."""
+
+    def __init__(self, reason: str, message: str = "") -> None:
+        self.reason = reason
+        super().__init__(message or reason)
+
+
 def _parse_json_object(raw_content: Any) -> dict[str, Any]:
     if isinstance(raw_content, list):
         parts = [str(item.get("text") or "") for item in raw_content if isinstance(item, dict)]
@@ -971,7 +979,7 @@ def _parse_json_object(raw_content: Any) -> dict[str, Any]:
     else:
         text = str(raw_content or "").strip()
     if not text:
-        raise ValueError("empty response content")
+        raise LLMResponseParseError("empty_content", "empty response content")
     try:
         obj = json.loads(text)
         if isinstance(obj, dict):
@@ -988,10 +996,13 @@ def _parse_json_object(raw_content: Any) -> dict[str, Any]:
     start = cleaned.find("{")
     end = cleaned.rfind("}")
     if start != -1 and end > start:
-        obj = json.loads(cleaned[start : end + 1])
-        if isinstance(obj, dict):
-            return obj
-    raise ValueError("response is not a valid JSON object")
+        try:
+            obj = json.loads(cleaned[start : end + 1])
+            if isinstance(obj, dict):
+                return obj
+        except json.JSONDecodeError:
+            pass
+    raise LLMResponseParseError("invalid_json", "response is not a valid JSON object")
 
 
 def _describe_http_error(code: int, raw_body: str = "") -> str:
@@ -1134,7 +1145,7 @@ class OpenAIClassifier:
         if self.reasoning_effort == "medium":
             return 2048
         if self.reasoning_effort == "low":
-            return 1024
+            return 1536
         return 512
 
     def _classify_timeout(self) -> float:
@@ -1240,7 +1251,12 @@ class OpenAIClassifier:
             attempts.append(({"type": "json_object"}, False))
             attempts.append((None, False))
 
-        for idx, (fmt, send_effort) in enumerate(attempts):
+        idx = 0
+        parse_retries = 0
+        max_parse_retries = 2
+        last_parse_err: LLMResponseParseError | None = None
+        while idx < len(attempts):
+            fmt, send_effort = attempts[idx]
             body: dict[str, Any] = {
                 "model": self.model,
                 "messages": [
@@ -1257,13 +1273,29 @@ class OpenAIClassifier:
                 body["temperature"] = 0.0
 
             try:
-                resp_json = self._post_chat_completions(body, timeout=req_timeout)
-                raw_content = resp_json["choices"][0]["message"]["content"]
-                parsed = _parse_json_object(raw_content)
+                try:
+                    resp_json = self._post_chat_completions(body, timeout=req_timeout)
+                except json.JSONDecodeError as exc:
+                    raise LLMResponseParseError("invalid_http_json", "non-JSON HTTP 200 body") from exc
+
+                if not isinstance(resp_json, dict):
+                    raise LLMResponseParseError("missing_choices", "missing choices/message in response")
+                choices = resp_json.get("choices")
+                if not isinstance(choices, list) or not choices:
+                    raise LLMResponseParseError("missing_choices", "missing choices/message in response")
+                msg = choices[0].get("message") if isinstance(choices[0], dict) else None
+                if not isinstance(msg, dict):
+                    raise LLMResponseParseError("missing_choices", "missing choices/message in response")
+
+                parsed = _parse_json_object(msg.get("content"))
                 verdict = str(parsed.get("verdict") or "ham")
                 if verdict not in ("spam", "suspicious", "ham"):
                     verdict = "ham"
-                conf = max(0.0, min(1.0, float(parsed.get("confidence", 0.0))))
+                try:
+                    raw_conf = float(parsed.get("confidence", 0.0))
+                except (TypeError, ValueError) as exc:
+                    raise LLMResponseParseError("invalid_confidence", "non-numeric confidence") from exc
+                conf = max(0.0, min(1.0, raw_conf))
                 cat = str(parsed.get("category") or "normal")
                 reason = str(parsed.get("reason_zh") or "模型判定").strip()[:100]
                 return Verdict(
@@ -1275,7 +1307,21 @@ class OpenAIClassifier:
                 )
             except urllib.error.HTTPError as exc:
                 if exc.code == 400 and idx < len(attempts) - 1:
+                    idx += 1
                     continue
                 raise
+            except LLMResponseParseError as exc:
+                last_parse_err = exc
+                if parse_retries < max_parse_retries:
+                    parse_retries += 1
+                    if send_effort:
+                        next_idx = next((j for j in range(idx + 1, len(attempts)) if attempts[j][1] is False), None)
+                        idx = next_idx if next_idx is not None else idx + 1
+                    elif idx + 1 < len(attempts):
+                        idx += 1
+                    continue
+                raise last_parse_err
 
+        if last_parse_err is not None:
+            raise last_parse_err
         return Verdict("ham", 0.0, "normal", "分类回退放行", used_llm=True)

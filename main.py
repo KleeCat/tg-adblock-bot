@@ -20,6 +20,7 @@ from typing import Any
 from db import LIMIT_BYOK_ONLY, Store
 from detector import (
     DEFAULT_STREAMING_DISPLAY_LABELS,
+    LLMResponseParseError,
     OpenAIClassifier,
     Verdict,
     build_snippet,
@@ -400,24 +401,42 @@ class AdBlockService:
             disable_notification=False,
         )
 
-    def _notify_byok_runtime_error(self, owner_id: int, owner_chat_id: int, detail: str) -> None:
+    def _notify_byok_runtime_error(
+        self,
+        owner_id: int,
+        owner_chat_id: int,
+        detail: str,
+        *,
+        is_parse_error: bool = False,
+    ) -> None:
         now = time.monotonic()
         with self._state_lock:
             last = self._last_key_err_notified.get(owner_id, 0.0)
             if now - last < 3600.0:
                 return
             self._last_key_err_notified[owner_id] = now
-        clear_hint = (
-            "更换密钥/模型或检查余额"
-            if self._is_byok_only(owner_id)
-            else "测试、更换密钥，或清除以切回默认通道"
-        )
+        if is_parse_error:
+            body_text = (
+                "⚠️ <b>AI 模型返回解析异常（非密钥故障）</b>\n\n"
+                f"• 异常摘要：{html.escape(detail)}\n"
+                "• 接口已正常连通，但模型经降级重试后仍返回空内容或非标准 JSON，本次陌生人消息已跳过 AI 精判（你的 API Key 与余额通常正常）。\n"
+                "• 若频繁出现，可点下方按钮调低思考强度或切换更稳定的模型（每小时最多提醒一次）。"
+            )
+        else:
+            clear_hint = (
+                "更换密钥/模型或检查余额"
+                if self._is_byok_only(owner_id)
+                else "测试、更换密钥，或清除以切回默认通道"
+            )
+            body_text = (
+                "⚠️ <b>你的自有 API Key 调用失败</b>\n\n"
+                f"• 故障摘要：{html.escape(detail)}\n"
+                "• 为保护额度隔离，系统不会自动切换至默认通道，本次陌生人消息未能执行 AI 精判。\n"
+                f"• 请点下方按钮{clear_hint}（每小时最多提醒一次）。"
+            )
         self._safe_send(
             owner_chat_id,
-            "⚠️ <b>你的自有 API Key 调用失败</b>\n\n"
-            f"• 故障摘要：{html.escape(detail)}\n"
-            "• 为保护额度隔离，系统不会自动切换至默认通道，本次陌生人消息未能执行 AI 精判。\n"
-            f"• 请点下方按钮{clear_hint}（每小时最多提醒一次）。",
+            body_text,
             reply_markup={"inline_keyboard": [[{"text": "🔑 打开 API 配置", "callback_data": "nav:apikey"}]]},
             disable_notification=False,
         )
@@ -712,7 +731,15 @@ class AdBlockService:
                     verdict.reason_zh,
                 )
             except Exception as exc:
-                err_tag = f"HTTP {exc.code}" if isinstance(exc, urllib.error.HTTPError) else type(exc).__name__
+                is_parse_err = isinstance(exc, (LLMResponseParseError, ValueError)) and not isinstance(
+                    exc, urllib.error.HTTPError
+                )
+                if isinstance(exc, urllib.error.HTTPError):
+                    err_tag = f"HTTP {exc.code}"
+                elif isinstance(exc, LLMResponseParseError):
+                    err_tag = f"响应解析异常({exc.reason})"
+                else:
+                    err_tag = type(exc).__name__
                 LOG.error(
                     "LLM classification failed owner=%s engine=%s peer=%s: %s",
                     owner_id,
@@ -721,11 +748,12 @@ class AdBlockService:
                     err_tag,
                 )
                 if engine_kind == "byok":
-                    self._notify_byok_runtime_error(owner_id, owner_chat_id, err_tag)
+                    self._notify_byok_runtime_error(owner_id, owner_chat_id, err_tag, is_parse_error=is_parse_err)
                 elif engine_kind == "shared":
                     admin_id = self.allowed_owner_id()
                     if admin_id is not None and self.store.get_user_api_config(admin_id):
-                        self._notify_byok_runtime_error(admin_id, admin_id, f"共享通道调用失败({err_tag})")
+                        shared_detail = f"共享通道{err_tag}" if is_parse_err else f"共享通道调用失败({err_tag})"
+                        self._notify_byok_runtime_error(admin_id, admin_id, shared_detail, is_parse_error=is_parse_err)
                 return
 
         if verdict.verdict == "spam" and verdict.confidence >= self.spam_confidence:
