@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import tempfile
 import unittest
+import urllib.error
 from pathlib import Path
 from typing import Any
 
@@ -11,13 +12,15 @@ from detector import (
     LLMResponseParseError,
     OpenAIClassifier,
     Verdict,
+    apply_post_llm_guardrails,
     extract_signals,
     fast_rule_check,
     mask_api_key,
     normalize_reasoning_effort,
     validate_base_url,
 )
-from main import AdBlockService
+from main import AdBlockService, bootstrap_bot
+from tg_api import TelegramAPIError
 
 
 class FakeTG:
@@ -2140,6 +2143,196 @@ class AdBlockTests(unittest.TestCase):
         self.assertEqual(len(auth_notices), 1)
         self.assertIn("你的自有 API Key 调用失败", auth_notices[0]["text"])
         self.assertIn("共享通道调用失败(HTTP 401)", auth_notices[0]["text"])
+
+    def test_personal_contact_bot_bio_guardrail_downgrades_clean_inquiry_only(self) -> None:
+        # Positive cases: clean substantive inquiry + personal contact bot bio + LLM profile_bio_spam -> downgrade to suspicious
+        self.clf.verdict = Verdict("spam", 0.95, "profile_bio_spam", "简介挂联系bot引流", used_llm=True)
+        for offset, (bio, text) in enumerate(
+            [
+                ("快速联系我👉🏻 @auqa4ward_bot", "你好，需要一个香港节点"),
+                ("双向联系 @my_relay_bot", "请问现在还有位置吗"),
+            ],
+            start=1,
+        ):
+            pid = 66000 + offset
+            self.tg.chat_bios[pid] = {"id": pid, "first_name": f"BuyerBotBio{offset}", "bio": bio}
+            del_before = len(self.tg.deleted_batches)
+            self.tg.sent_messages.clear()
+            self.svc.handle_business_message(
+                {
+                    "business_connection_id": "bc_1",
+                    "message_id": 9200 + offset,
+                    "chat": {"id": pid, "type": "private"},
+                    "from": {"id": pid, "first_name": f"BuyerBotBio{offset}"},
+                    "text": text,
+                }
+            )
+            self.assertEqual(len(self.tg.deleted_batches), del_before)
+            self.assertNotEqual(self.store.get_peer(10001, pid)["status"], "blocked")
+            recent = self.store.list_recent_recycle(10001, limit=1)
+            self.assertEqual(len(recent), 1)
+            self.assertEqual(recent[0]["peer_id"], pid)
+            self.assertEqual(recent[0]["verdict"], "suspicious")
+            self.assertEqual(recent[0]["deleted"], 0)
+            self.assertEqual(len(self.tg.sent_messages), 1)
+            self.assertIn("仅个人联系bot+纯文本，降级仅提醒", recent[0]["reason"])
+
+        # Negative cases: MUST NOT downgrade (still deleted & auto-banned)
+        negative_cases = [
+            ("快速联系我👉🏻 @auqa4ward_bot", "Hi", "profile_bio_spam"),
+            ("https://t.me/tomreview UPAY USDT @tom_bot", "你好，需要一个香港节点", "profile_bio_spam"),
+            ("发卡 @my_bot", "你好，需要一个香港节点", "profile_bio_spam"),
+            ("@ai_key_shop_bot", "你好，需要一个香港节点", "profile_bio_spam"),
+            ("快速联系我👉🏻 @auqa4ward_bot", "需要节点 https://t.me/spam", "profile_bio_spam"),
+            ("快速联系我👉🏻 @auqa4ward_bot", "你好，需要一个香港节点", "promo_ad"),
+        ]
+        for idx, (bio, text, cat) in enumerate(negative_cases, start=10):
+            pid = 66000 + idx
+            self.tg.chat_bios[pid] = {"id": pid, "first_name": f"SpamBio{idx}", "bio": bio}
+            self.clf.verdict = Verdict("spam", 0.95, cat, "真广告命中", used_llm=True)
+            del_before = len(self.tg.deleted_batches)
+            self.svc.handle_business_message(
+                {
+                    "business_connection_id": "bc_1",
+                    "message_id": 9200 + idx,
+                    "chat": {"id": pid, "type": "private"},
+                    "from": {"id": pid, "first_name": f"SpamBio{idx}"},
+                    "text": text,
+                }
+            )
+            self.assertEqual(len(self.tg.deleted_batches), del_before + 1, f"case {idx} should delete")
+            self.assertEqual(self.store.get_peer(10001, pid)["status"], "blocked", f"case {idx} should ban")
+
+    def test_owner_reply_during_llm_skips_stale_spam_verdict(self) -> None:
+        svc_ref = self.svc
+
+        class OwnerRepliesDuringClassify(FakeClassifier):
+            def classify(
+                self,
+                signals: dict[str, Any],
+                prior_context: list[str],
+                image_bytes: bytes | None = None,
+            ) -> Verdict:
+                self.calls += 1
+                svc_ref.handle_business_message(
+                    {
+                        "business_connection_id": "bc_1",
+                        "message_id": 9302,
+                        "chat": {"id": 66101, "type": "private"},
+                        "from": {"id": 10001, "first_name": "Cat"},
+                        "text": "我在，稍等发你",
+                    }
+                )
+                return Verdict("spam", 0.95, "promo_ad", "并发过时误判", used_llm=True)
+
+        clf = OwnerRepliesDuringClassify()
+        svc = AdBlockService(self.store, self.tg, clf)  # type: ignore[arg-type]
+        svc_ref = svc
+        svc.handle_business_connection(
+            {
+                "id": "bc_1",
+                "user": {"id": 10001, "first_name": "Cat"},
+                "user_chat_id": 10001,
+                "is_enabled": True,
+                "rights": {"can_read_messages": True, "can_delete_all_messages": True},
+            }
+        )
+        self.tg.chat_bios[66101] = {"id": 66101, "first_name": "RealBuyer", "bio": ""}
+        del_before = len(self.tg.deleted_batches)
+        rb_before = len(self.store.list_recent_recycle(10001, limit=50))
+        svc.handle_business_message(
+            {
+                "business_connection_id": "bc_1",
+                "message_id": 9301,
+                "chat": {"id": 66101, "type": "private"},
+                "from": {"id": 66101, "first_name": "RealBuyer"},
+                "text": "哥，我是ns人找车的",
+            }
+        )
+        self.assertEqual(clf.calls, 1)
+        self.assertEqual(len(self.tg.deleted_batches), del_before)
+        self.assertEqual(len(self.store.list_recent_recycle(10001, limit=50)), rb_before)
+        self.assertEqual(self.store.get_peer(10001, 66101)["status"], "trusted")
+        self.assertEqual(self.store.get_peer(10001, 66101)["trust_reason"], "owner_replied")
+
+    def test_bootstrap_bot_retries_transient_dns_and_fails_fast_on_401(self) -> None:
+        class BootstrapTG:
+            def __init__(self, failures: list[Exception]) -> None:
+                self._failures = list(failures)
+                self.get_me_calls = 0
+                self.delete_webhook_calls = 0
+                self.command_calls: list[tuple[list[dict[str, str]], dict[str, Any] | None]] = []
+
+            def get_me(self) -> dict[str, Any]:
+                self.get_me_calls += 1
+                if self._failures:
+                    raise self._failures.pop(0)
+                return {"id": 900000001, "username": "hsdsbot", "can_connect_to_business": True}
+
+            def delete_webhook(self) -> bool:
+                self.delete_webhook_calls += 1
+                return True
+
+            def set_my_commands(
+                self,
+                commands: list[dict[str, str]],
+                scope: dict[str, Any] | None = None,
+            ) -> bool:
+                self.command_calls.append((list(commands), scope))
+                return True
+
+        # 1. Transient DNS failures -> retries with exponential backoff and succeeds on 3rd attempt
+        dns_err = urllib.error.URLError(OSError(-3, "Temporary failure in name resolution"))
+        btg = BootstrapTG([dns_err, dns_err])
+        svc = AdBlockService(self.store, btg, self.clf)  # type: ignore[arg-type]
+        delays: list[float] = []
+        ok = bootstrap_bot(
+            btg,
+            svc,
+            openai_model="gpt-6.2-sol",
+            stop_check=lambda: False,
+            sleep_fn=delays.append,
+        )
+        self.assertTrue(ok)
+        self.assertEqual(btg.get_me_calls, 3)
+        self.assertEqual(delays, [2.0, 4.0])
+        self.assertEqual(svc.bot_info["username"], "hsdsbot")
+        self.assertEqual(btg.delete_webhook_calls, 1)
+        self.assertEqual(len(btg.command_calls), 2)
+
+        # 2. HTTP 401 -> permanent auth error raises immediately with 0 retries
+        btg_401 = BootstrapTG([TelegramAPIError("getMe", 401, "Unauthorized")])
+        delays_401: list[float] = []
+        with self.assertRaises(TelegramAPIError):
+            bootstrap_bot(
+                btg_401,
+                svc,
+                openai_model="gpt-6.2-sol",
+                stop_check=lambda: False,
+                sleep_fn=delays_401.append,
+            )
+        self.assertEqual(btg_401.get_me_calls, 1)
+        self.assertEqual(delays_401, [])
+
+        # 3. stop_check flips to True during retry -> returns False cleanly
+        btg_stop = BootstrapTG([dns_err, dns_err])
+        stop_flag = [False]
+        delays_stop: list[float] = []
+
+        def _sleep_and_stop(d: float) -> None:
+            delays_stop.append(d)
+            stop_flag[0] = True
+
+        ok_stop = bootstrap_bot(
+            btg_stop,
+            svc,
+            openai_model="gpt-6.2-sol",
+            stop_check=lambda: stop_flag[0],
+            sleep_fn=_sleep_and_stop,
+        )
+        self.assertFalse(ok_stop)
+        self.assertEqual(btg_stop.get_me_calls, 1)
+        self.assertEqual(delays_stop, [2.0])
 
 
 if __name__ == "__main__":

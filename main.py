@@ -23,6 +23,7 @@ from detector import (
     LLMResponseParseError,
     OpenAIClassifier,
     Verdict,
+    apply_post_llm_guardrails,
     build_snippet,
     extract_signals,
     fast_rule_check,
@@ -718,6 +719,22 @@ class AdBlockService:
                 verdict = clf.classify(signals, peer["recent_context"], image_bytes)
                 if engine_kind == "byok":
                     self.store.increment_daily_byok_usage(owner_id, _today_key())
+                guarded = apply_post_llm_guardrails(
+                    verdict,
+                    signals,
+                    suspicious_confidence=self.suspicious_confidence,
+                )
+                if guarded is not verdict:
+                    LOG.info(
+                        "Post-LLM guardrail downgraded owner=%s peer=%s from %s(%.2f) -> %s(%.2f)",
+                        owner_id,
+                        peer_id,
+                        verdict.verdict,
+                        verdict.confidence,
+                        guarded.verdict,
+                        guarded.confidence,
+                    )
+                    verdict = guarded
                 LOG.info(
                     "LLM verdict owner=%s engine=%s model=%s peer=%s media=%s -> %s (%.2f, %s): %s",
                     owner_id,
@@ -755,6 +772,11 @@ class AdBlockService:
                         shared_detail = f"共享通道{err_tag}" if is_parse_err else f"共享通道调用失败({err_tag})"
                         self._notify_byok_runtime_error(admin_id, admin_id, shared_detail, is_parse_error=is_parse_err)
                 return
+
+        latest_peer = self.store.get_peer(owner_id, peer_id)
+        if latest_peer["status"] == "trusted":
+            LOG.info("Skipping verdict for peer %s (owner replied while LLM was running)", peer_id)
+            return
 
         if verdict.verdict == "spam" and verdict.confidence >= self.spam_confidence:
             ids_to_delete = list(peer["pending_msg_ids"]) or [msg_id]
@@ -3031,6 +3053,55 @@ class AdBlockService:
             return False
 
 
+def bootstrap_bot(
+    tg: Any,
+    service: AdBlockService,
+    *,
+    openai_model: str,
+    stop_check: Callable[[], bool],
+    sleep_fn: Callable[[float], None] = time.sleep,
+    initial_delay: float = 2.0,
+    max_delay: float = 30.0,
+) -> bool:
+    """Retry transient network/DNS errors during bot startup with exponential backoff."""
+    attempt = 0
+    delay = max(0.1, float(initial_delay))
+    while not stop_check():
+        attempt += 1
+        try:
+            me = tg.get_me()
+            service.bot_info = me
+            tg.delete_webhook()
+            service.sync_bot_commands()
+            LOG.info(
+                "Started @%s (id=%s, can_connect_to_business=%s, model=%s)",
+                me.get("username"),
+                me.get("id"),
+                me.get("can_connect_to_business"),
+                openai_model,
+            )
+            return True
+        except (TelegramAPIError, urllib.error.URLError, TimeoutError, OSError) as exc:
+            if isinstance(exc, TelegramAPIError) and exc.code in (401, 404):
+                raise
+            LOG.warning(
+                "Startup bootstrap failed (attempt %d, retrying in %.0fs): %s",
+                attempt,
+                delay,
+                exc,
+            )
+            if sleep_fn is time.sleep:
+                remaining = delay
+                while remaining > 0 and not stop_check():
+                    step = min(0.5, remaining)
+                    sleep_fn(step)
+                    remaining -= step
+            else:
+                sleep_fn(delay)
+            delay = min(max_delay, delay * 2.0)
+    return False
+
+
 def run_forever() -> None:
     logging.basicConfig(
         level=logging.INFO,
@@ -3075,18 +3146,6 @@ def run_forever() -> None:
         cold_start_max_messages=cold_max,
     )
 
-    me = tg.get_me()
-    service.bot_info = me
-    LOG.info(
-        "Started @%s (id=%s, can_connect_to_business=%s, model=%s)",
-        me.get("username"),
-        me.get("id"),
-        me.get("can_connect_to_business"),
-        openai_model,
-    )
-    tg.delete_webhook()
-    service.sync_bot_commands()
-
     stop = False
 
     def _sig_handler(_signum: int, _frame: Any) -> None:
@@ -3095,6 +3154,11 @@ def run_forever() -> None:
 
     signal.signal(signal.SIGINT, _sig_handler)
     signal.signal(signal.SIGTERM, _sig_handler)
+
+    if not bootstrap_bot(tg, service, openai_model=openai_model, stop_check=lambda: stop):
+        store.close()
+        LOG.info("Stopped cleanly.")
+        return
 
     saved_offset = store.get_kv("update_offset")
     offset: int | None = int(saved_offset) if saved_offset else None

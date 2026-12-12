@@ -105,6 +105,15 @@ _SHORT_ICEBREAKER_RE = re.compile(
     r"|hi|hello|hey|yo|👋|🤝|🙏|😊|😁|\?|？|。|\.)[\s!！?？~～.。👋🤝🙏😊]*$",
     re.IGNORECASE,
 )
+_AT_HANDLE_RE = re.compile(r"@([a-z0-9_]{4,})", re.IGNORECASE)
+_BIO_NON_BOT_CONTACT_RE = re.compile(
+    r"(https?://|t\.me/|telegram\.me/|vx[:：\s]|威信|薇信|\+v[:：\s])",
+    re.IGNORECASE,
+)
+_BIO_COMMERCIAL_BOT_RE = re.compile(
+    r"(shop|store|faka|card|pay|usdt|trx|vip|key|api|cdn|sms|vpn|proxy|porn|sex|bet|casino|promo|buy|sell|trade|mall|kefu)",
+    re.IGNORECASE,
+)
 
 SYSTEM_PROMPT = """你是 Telegram 个人账号「聊天自动化（Business Mode）」的私聊反垃圾与诈骗识别专家。
 你只审查「号主尚未回复过的陌生人冷启动私聊消息」。请结合发送者昵称、用户名、个人简介(bio)、隐藏实体(超链接/转发来源/按钮)、历史前几句上下文以及图片内容，精准判断这是否属于垃圾广告或诈骗引流。
@@ -835,6 +844,92 @@ def fast_rule_check(
         )
 
     return None
+
+
+def _is_personal_contact_bot_bio(bio: str) -> bool:
+    """Return True when bio only contains personal forwarding/contact bot handle(s) without promo cues."""
+    if not bio or not bio.strip():
+        return False
+    bio_nfkc, _ = _normalize_profile_text(bio)
+    if _BIO_NON_BOT_CONTACT_RE.search(bio_nfkc):
+        return False
+    handles = _AT_HANDLE_RE.findall(bio_nfkc)
+    if not (1 <= len(handles) <= 2):
+        return False
+    if any(not h.lower().endswith("bot") or _BIO_COMMERCIAL_BOT_RE.search(h) for h in handles):
+        return False
+    bio_instant, bio_strong, bio_soft = _extract_profile_ad_signals(bio)
+    if bio_instant or bio_strong or not all(t == "双向" for t in bio_soft):
+        return False
+    if PROFILE_REDIRECT_RE.search(bio_nfkc.replace("双向联系", "")):
+        return False
+    return True
+
+
+def apply_post_llm_guardrails(
+    verdict: Verdict,
+    signals: dict[str, Any],
+    *,
+    suspicious_confidence: float = 0.55,
+) -> Verdict:
+    """Downgrade profile_bio_spam blind-delete to alert-only when bio only has a personal contact bot."""
+    if not verdict.used_llm or verdict.verdict != "spam" or verdict.category != "profile_bio_spam":
+        return verdict
+
+    if not _is_personal_contact_bot_bio(str(signals.get("sender_bio") or "")):
+        return verdict
+
+    name = str(signals.get("sender_name") or "")
+    name_nfkc, name_compact = _normalize_profile_text(name)
+    name_instant, name_strong, name_soft = _extract_profile_ad_signals(name)
+    if (
+        name_instant
+        or name_strong
+        or name_soft
+        or URL_OR_HANDLE_RE.search(name_nfkc)
+        or PROFILE_REDIRECT_RE.search(name_nfkc)
+        or PROFILE_REDIRECT_RE.search(name_compact)
+        or _SPACED_CJK_NAME_RE.search(name)
+    ):
+        return verdict
+
+    text = str(signals.get("text") or "").strip()
+    extra_text = str(signals.get("extra_text") or "")
+    if (
+        signals.get("media_kind") != "text"
+        or not text
+        or _is_greeting_or_icebreaker(signals)
+        or signals.get("photo_file_id")
+        or int(signals.get("custom_emoji_count") or 0) >= 10
+        or signals.get("hidden_urls")
+        or signals.get("inline_buttons")
+        or signals.get("forward_info")
+        or signals.get("contact_info")
+        or signals.get("checklist_info")
+        or signals.get("via_bot")
+    ):
+        return verdict
+
+    text_nfkc = unicodedata.normalize("NFKC", text).lower()
+    extra_text_nfkc = unicodedata.normalize("NFKC", extra_text).lower()
+    if (
+        URL_OR_HANDLE_RE.search(text_nfkc)
+        or URL_OR_HANDLE_RE.search(extra_text_nfkc)
+        or PROFILE_REDIRECT_RE.search(text_nfkc)
+        or PROFILE_REDIRECT_RE.search(extra_text_nfkc)
+        or any(t in text_nfkc or t in extra_text_nfkc for t in HARD_BLACK_TERMS)
+    ):
+        return verdict
+
+    downgraded_conf = min(verdict.confidence, max(float(suspicious_confidence), 0.70))
+    base_reason = verdict.reason_zh.strip()[:66]
+    return Verdict(
+        verdict="suspicious",
+        confidence=downgraded_conf,
+        category=verdict.category,
+        reason_zh=f"{base_reason}（仅个人联系bot+纯文本，降级仅提醒）",
+        used_llm=True,
+    )
 
 
 _CODE_FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
