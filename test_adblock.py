@@ -20,7 +20,7 @@ from detector import (
     validate_base_url,
 )
 from main import AdBlockService, bootstrap_bot
-from relay import DEFAULT_RELAY_WELCOME, RELAY_CONNECTION_ID, RelayBotService
+from relay import DEFAULT_RELAY_WELCOME, RELAY_CONNECTION_ID, RelayBotService, load_relay_configs_from_env
 from tg_api import TelegramAPIError
 
 
@@ -2337,9 +2337,10 @@ class AdBlockTests(unittest.TestCase):
 
 
 class FakeRelayTG(FakeTG):
-    def __init__(self, *, username: str = "my_relay_bot") -> None:
+    def __init__(self, *, username: str = "my_relay_bot", bot_id: int = 900000002) -> None:
         super().__init__()
         self._username = username
+        self._bot_id = bot_id
         self.forwarded_messages: list[dict[str, Any]] = []
         self.copied_messages: list[dict[str, Any]] = []
         self.reactions: list[tuple[int, int, str]] = []
@@ -2352,7 +2353,7 @@ class FakeRelayTG(FakeTG):
         return self.next_msg_id
 
     def get_me(self) -> dict[str, Any]:
-        return {"id": 900000002, "username": self._username, "is_bot": True}
+        return {"id": self._bot_id, "username": self._username, "is_bot": True}
 
     def send_message(self, chat_id: int, text: str, **kwargs: Any) -> dict[str, Any]:
         mid = self._alloc_mid()
@@ -2792,6 +2793,181 @@ class RelayBotTests(unittest.TestCase):
         )
         self.assertEqual(self.tg.deleted_batches, [])
         self.assertEqual(self.store.get_peer(10001, 90001)["status"], "blocked")
+
+    def test_multi_relay_isolation_same_msg_ids_welcome_and_status(self) -> None:
+        shared_byok_clf = FakeClassifier(
+            Verdict("ham", 0.05, "normal", "正常留言", used_llm=True),
+            base_url="https://api.deepseek.com",
+            api_key="sk-admin-relay-key",
+            model="deepseek-flash",
+        )
+        default_clf = FakeClassifier(Verdict("spam", 0.99, "promo_ad", "不应调用默认通道", used_llm=True))
+        svc = AdBlockService(
+            self.store,
+            self.tg,  # type: ignore[arg-type]
+            default_clf,  # type: ignore[arg-type]
+            explicit_owner_id=10001,
+            default_daily_llm_limit=LIMIT_BYOK_ONLY,
+            classifier_factory=lambda base_url, api_key, model, reasoning_effort="": shared_byok_clf,
+            resolve_base_url_dns=False,
+        )
+        self.store.set_user_api_config(10001, "sk-admin-relay-key", "https://api.deepseek.com", "deepseek-flash", "")
+        self.store.add_allowed_user(20002, display_name="Alt", note="双向传话", daily_llm_limit=0, share_admin_key=True)
+
+        bot1_tg = FakeRelayTG(username="relay_one_bot", bot_id=999000)
+        bot2_tg = FakeRelayTG(username="relay_two_bot", bot_id=999001)
+        relay1 = RelayBotService(svc, bot1_tg, owner_user_id=10001, legacy_kv_fallback=True)
+        relay2 = RelayBotService(svc, bot2_tg, owner_user_id=20002, default_welcome="二号欢迎语")
+        relay1.bot_info = bot1_tg.get_me()
+        relay2.bot_info = bot2_tg.get_me()
+        svc.register_relay_bot(10001, relay1.bot_info["username"])
+        svc.register_relay_bot(20002, relay2.bot_info["username"])
+
+        # Both bots forward first stranger message -> both allocate owner_msg_id=1001!
+        relay1.handle_message(
+            {
+                "message_id": 11,
+                "chat": {"id": 51001, "type": "private"},
+                "from": {"id": 51001, "first_name": "Guest1"},
+                "text": "找一号号主咨询",
+            }
+        )
+        relay2.handle_message(
+            {
+                "message_id": 22,
+                "chat": {"id": 52002, "type": "private"},
+                "from": {"id": 52002, "first_name": "Guest2"},
+                "text": "找二号号主咨询",
+            }
+        )
+        self.assertEqual(default_clf.calls, 0)
+        self.assertEqual(shared_byok_clf.calls, 2)
+        fwd1_mid = bot1_tg.forwarded_messages[0]["message_id"]
+        fwd2_mid = bot2_tg.forwarded_messages[0]["message_id"]
+        self.assertEqual(fwd1_mid, 1001)
+        self.assertEqual(fwd2_mid, 1001)
+
+        # Owner 1 & Owner 2 reply to owner_msg_id=1001 on their respective bots -> routed independently!
+        relay1.handle_message(
+            {
+                "message_id": 111,
+                "chat": {"id": 10001, "type": "private"},
+                "from": {"id": 10001, "first_name": "Cat"},
+                "reply_to_message": {"message_id": fwd1_mid},
+                "text": "一号回复你",
+            }
+        )
+        relay2.handle_message(
+            {
+                "message_id": 222,
+                "chat": {"id": 20002, "type": "private"},
+                "from": {"id": 20002, "first_name": "Alt"},
+                "reply_to_message": {"message_id": fwd2_mid},
+                "text": "二号回复你",
+            }
+        )
+        self.assertEqual(bot1_tg.copied_messages[0]["chat_id"], 51001)
+        self.assertEqual(bot2_tg.copied_messages[0]["chat_id"], 52002)
+
+        # /setwelcome on relay1 does not overwrite relay2 welcome
+        relay1.handle_message(
+            {
+                "message_id": 112,
+                "chat": {"id": 10001, "type": "private"},
+                "from": {"id": 10001, "first_name": "Cat"},
+                "text": "/setwelcome 一号专属欢迎语",
+            }
+        )
+        relay1.handle_message(
+            {"message_id": 113, "chat": {"id": 51002, "type": "private"}, "from": {"id": 51002}, "text": "/start"}
+        )
+        relay2.handle_message(
+            {"message_id": 223, "chat": {"id": 52003, "type": "private"}, "from": {"id": 52003}, "text": "/start"}
+        )
+        self.assertEqual(bot1_tg.sent_messages[-1]["text"], "一号专属欢迎语")
+        self.assertEqual(bot2_tg.sent_messages[-1]["text"], "二号欢迎语")
+
+        # Spam intercepted on relay2 stays in 20002's peer_states & recycle_bin, not 10001's
+        shared_byok_clf.verdict = Verdict("spam", 0.96, "promo_ad", "推销广告", used_llm=True)
+        relay2.handle_message(
+            {
+                "message_id": 224,
+                "chat": {"id": 52099, "type": "private"},
+                "from": {"id": 52099, "first_name": "AdBot"},
+                "text": "低价接粉代发广告 @bad_ad",
+            }
+        )
+        self.assertEqual(self.store.get_peer(20002, 52099)["status"], "blocked")
+        self.assertEqual(self.store.get_peer(10001, 52099)["status"], "unknown")
+        self.assertEqual(len(self.store.list_recent_recycle(20002)), 1)
+        self.assertEqual(len(self.store.list_recent_recycle(10001)), 0)
+
+        # Status views are scoped per owner
+        status1, _ = svc._build_status_view(10001)
+        status2, _ = svc._build_status_view(20002)
+        self.assertIn("@relay_one_bot", status1)
+        self.assertNotIn("@relay_two_bot", status1)
+        self.assertIn("@relay_two_bot", status2)
+        self.assertIn("管理员共享配置", status2)
+        self.assertNotIn("@relay_one_bot", status2)
+
+    def test_load_relay_configs_from_env_multi_and_dedup(self) -> None:
+        env = {
+            "RELAY_BOT_TOKEN": "111:AAA",
+            "RELAY_OWNER_USER_ID": "",
+            "RELAY_BOT_TOKEN_10": "1010:JJJ",
+            "RELAY_OWNER_USER_ID_10": "10010",
+            "RELAY_BOT_TOKEN_2": "222:BBB",
+            "RELAY_OWNER_USER_ID_2": "20002",
+            "RELAY_WELCOME_TEXT_2": "你好二号",
+            "RELAY_SHARE_ADMIN_KEY_2": "1",
+            "RELAY_BOT_TOKEN_3": "333:CCC",
+            "RELAY_BOT_TOKEN_4": "222:BBB",
+            "RELAY_OWNER_USER_ID_4": "40004",
+        }
+        cfgs = load_relay_configs_from_env(env, fallback_owner_id=10001)
+        self.assertEqual([(c.suffix, c.owner_user_id) for c in cfgs], [("", 10001), ("_2", 20002), ("_10", 10010)])
+        self.assertTrue(cfgs[0].legacy_kv_fallback)
+        self.assertFalse(cfgs[0].share_admin_key)
+        self.assertEqual(cfgs[1].default_welcome, "你好二号")
+        self.assertTrue(cfgs[1].share_admin_key)
+        self.assertFalse(cfgs[1].legacy_kv_fallback)
+
+    def test_legacy_relay_messages_schema_migration(self) -> None:
+        import sqlite3
+
+        legacy_path = Path(self.tmp.name) / "legacy_relay.sqlite"
+        conn = sqlite3.connect(str(legacy_path))
+        conn.execute(
+            """
+            CREATE TABLE relay_messages (
+                owner_msg_id INTEGER PRIMARY KEY,
+                peer_id INTEGER NOT NULL,
+                peer_msg_id INTEGER NOT NULL,
+                created_at INTEGER NOT NULL
+            )
+            """
+        )
+        conn.execute("INSERT INTO relay_messages VALUES (555, 88001, 42, 1700000000)")
+        conn.commit()
+        conn.close()
+
+        migrated = Store(legacy_path)
+        try:
+            old_row = migrated.get_relay_mapping(555, owner_user_id=0, bot_id=0)
+            assert old_row is not None
+            self.assertEqual(old_row["peer_id"], 88001)
+            self.assertEqual(old_row["peer_msg_id"], 42)
+
+            migrated.save_relay_mapping(1001, 61001, 10, owner_user_id=10001, bot_id=999000)
+            migrated.save_relay_mapping(1001, 62002, 20, owner_user_id=20002, bot_id=999001)
+            m1 = migrated.get_relay_mapping(1001, owner_user_id=10001, bot_id=999000)
+            m2 = migrated.get_relay_mapping(1001, owner_user_id=20002, bot_id=999001)
+            assert m1 is not None and m2 is not None
+            self.assertEqual(m1["peer_id"], 61001)
+            self.assertEqual(m2["peer_id"], 62002)
+        finally:
+            migrated.close()
 
 
 if __name__ == "__main__":

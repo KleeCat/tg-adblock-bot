@@ -1,8 +1,9 @@
 """Integrated two-way private-chat relay bot sharing adblock pipeline & lists."""
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 import html
 import logging
 import re
@@ -41,6 +42,77 @@ RELAY_OWNER_COMMANDS: list[dict[str, str]] = [
 ]
 
 _TG_USER_LINK_RE = re.compile(r'<a href="tg://user\?id=-?\d+">(.*?)</a>')
+_RELAY_TOKEN_INDEXED_RE = re.compile(r"^RELAY_BOT_TOKEN_([1-9]\d*)$")
+
+
+@dataclass(frozen=True)
+class RelayBotConfig:
+    token: str
+    owner_user_id: int
+    default_welcome: str = DEFAULT_RELAY_WELCOME
+    share_admin_key: bool = False
+    suffix: str = ""
+    legacy_kv_fallback: bool = False
+
+
+def _parse_env_bool(raw: str) -> bool:
+    return raw.strip().lower() in ("1", "true", "yes", "on")
+
+
+def load_relay_configs_from_env(
+    env: Mapping[str, str],
+    *,
+    fallback_owner_id: int | None = None,
+) -> list[RelayBotConfig]:
+    suffixes: list[tuple[str, bool]] = []
+    if str(env.get("RELAY_BOT_TOKEN") or "").strip():
+        suffixes.append(("", True))
+
+    indexed: list[tuple[int, str]] = []
+    for key, val in env.items():
+        m = _RELAY_TOKEN_INDEXED_RE.match(str(key))
+        if m and str(val or "").strip():
+            indexed.append((int(m.group(1)), f"_{m.group(1)}"))
+    indexed.sort(key=lambda item: item[0])
+    for _idx, suffix in indexed:
+        suffixes.append((suffix, False))
+
+    configs: list[RelayBotConfig] = []
+    seen_tokens: set[str] = set()
+    for suffix, legacy_fallback in suffixes:
+        token = str(env.get(f"RELAY_BOT_TOKEN{suffix}") or "").strip()
+        if not token:
+            continue
+        if token in seen_tokens:
+            LOG.warning("RELAY_BOT_TOKEN%s duplicates an earlier token; skipping", suffix)
+            continue
+
+        owner_raw = str(env.get(f"RELAY_OWNER_USER_ID{suffix}") or "").strip()
+        if owner_raw.lstrip("-").isdigit():
+            owner_id: int | None = int(owner_raw)
+        elif suffix == "" and fallback_owner_id is not None:
+            owner_id = int(fallback_owner_id)
+        else:
+            owner_id = None
+
+        if owner_id is None:
+            LOG.warning("RELAY_BOT_TOKEN%s is set, but no valid owner user ID found; skipping", suffix)
+            continue
+
+        welcome = str(env.get(f"RELAY_WELCOME_TEXT{suffix}") or "").strip() or DEFAULT_RELAY_WELCOME
+        share_key = _parse_env_bool(str(env.get(f"RELAY_SHARE_ADMIN_KEY{suffix}") or ""))
+        seen_tokens.add(token)
+        configs.append(
+            RelayBotConfig(
+                token=token,
+                owner_user_id=owner_id,
+                default_welcome=welcome,
+                share_admin_key=share_key,
+                suffix=suffix,
+                legacy_kv_fallback=legacy_fallback,
+            )
+        )
+    return configs
 
 
 def _strip_tg_links(text: str) -> str:
@@ -57,19 +129,35 @@ class RelayBotService:
         *,
         owner_user_id: int,
         default_welcome: str = DEFAULT_RELAY_WELCOME,
+        legacy_kv_fallback: bool = False,
     ) -> None:
         self.adblock = adblock
         self.relay_tg = relay_tg
         self.owner_user_id = int(owner_user_id)
         self.default_welcome = (default_welcome or DEFAULT_RELAY_WELCOME).strip() or DEFAULT_RELAY_WELCOME
+        self.legacy_kv_fallback = bool(legacy_kv_fallback)
         self.bot_info: dict[str, Any] = {}
         self._lock = threading.Lock()
         self._last_relayed_peer_id: int | None = None
         self._last_relayed_at: float = 0.0
         self._seen_cold_msg_ids: dict[int, list[int]] = {}
 
+    def _bot_id(self) -> int:
+        return int(self.bot_info.get("id") or 0)
+
+    def _welcome_kv_key(self) -> str:
+        bid = self._bot_id()
+        return f"relay_welcome:{bid}" if bid else f"relay_welcome:owner_{self.owner_user_id}"
+
+    def _offset_kv_key(self) -> str:
+        bid = self._bot_id()
+        return f"relay_update_offset:{bid}" if bid else f"relay_update_offset:owner_{self.owner_user_id}"
+
     def _get_welcome_text(self) -> str:
-        saved = self.adblock.store.get_kv("relay_welcome")
+        store = self.adblock.store
+        saved = store.get_kv(self._welcome_kv_key())
+        if saved is None and self.legacy_kv_fallback:
+            saved = store.get_kv("relay_welcome")
         if saved is not None and saved.strip():
             return saved.strip()
         return self.default_welcome
@@ -493,7 +581,13 @@ class RelayBotService:
 
         fwd_msg_id = int((fwd or {}).get("message_id") or 0)
         if fwd_msg_id:
-            self.adblock.store.save_relay_mapping(fwd_msg_id, peer_id, msg_id)
+            self.adblock.store.save_relay_mapping(
+                fwd_msg_id,
+                peer_id,
+                msg_id,
+                owner_user_id=self.owner_user_id,
+                bot_id=self._bot_id(),
+            )
 
         origin = (fwd or {}).get("forward_origin")
         if isinstance(origin, dict):
@@ -544,7 +638,13 @@ class RelayBotService:
         sent = self._safe_send(self.owner_user_id, text, reply_markup=markup, disable_notification=True)
         card_mid = int((sent or {}).get("message_id") or 0)
         if card_mid:
-            self.adblock.store.save_relay_mapping(card_mid, peer_id, peer_msg_id)
+            self.adblock.store.save_relay_mapping(
+                card_mid,
+                peer_id,
+                peer_msg_id,
+                owner_user_id=self.owner_user_id,
+                bot_id=self._bot_id(),
+            )
 
     @staticmethod
     def _header_action_buttons(peer_id: int, status: str) -> list[dict[str, str]]:
@@ -641,7 +741,13 @@ class RelayBotService:
         sent = self._safe_send(self.owner_user_id, text, reply_markup=markup, disable_notification=True)
         card_mid = int((sent or {}).get("message_id") or 0)
         if card_mid:
-            self.adblock.store.save_relay_mapping(card_mid, peer_id, peer_msg_id)
+            self.adblock.store.save_relay_mapping(
+                card_mid,
+                peer_id,
+                peer_msg_id,
+                owner_user_id=self.owner_user_id,
+                bot_id=self._bot_id(),
+            )
 
     def _handle_owner_message(self, msg: dict[str, Any]) -> None:
         msg_id = int(msg.get("message_id") or 0)
@@ -707,6 +813,7 @@ class RelayBotService:
 
     def _handle_setwelcome(self, arg: str) -> None:
         store = self.adblock.store
+        welcome_key = self._welcome_kv_key()
         if not arg:
             cur = self._get_welcome_text()
             self._safe_send(
@@ -717,7 +824,9 @@ class RelayBotService:
             )
             return
         if arg == "-":
-            store.set_kv("relay_welcome", "")
+            store.set_kv(welcome_key, "")
+            if self.legacy_kv_fallback:
+                store.set_kv("relay_welcome", "")
             self._safe_send(
                 self.owner_user_id,
                 f"↩️ 已恢复默认欢迎语：\n<code>{html.escape(self.default_welcome)}</code>",
@@ -725,7 +834,7 @@ class RelayBotService:
             )
             return
         trimmed = arg[:1000]
-        store.set_kv("relay_welcome", trimmed)
+        store.set_kv(welcome_key, trimmed)
         self._safe_send(
             self.owner_user_id,
             f"✅ 欢迎语已更新为：\n<code>{html.escape(trimmed)}</code>",
@@ -738,7 +847,11 @@ class RelayBotService:
         if arg and arg.lstrip("-").isdigit():
             target_id = int(arg)
         elif isinstance(reply_to, dict) and reply_to.get("message_id"):
-            mapping = store.get_relay_mapping(int(reply_to["message_id"]))
+            mapping = store.get_relay_mapping(
+                int(reply_to["message_id"]),
+                owner_user_id=self.owner_user_id,
+                bot_id=self._bot_id(),
+            )
             if mapping:
                 target_id = int(mapping["peer_id"])
 
@@ -769,7 +882,11 @@ class RelayBotService:
 
     def _handle_owner_reply(self, msg_id: int, reply_msg_id: int) -> None:
         store = self.adblock.store
-        mapping = store.get_relay_mapping(reply_msg_id)
+        mapping = store.get_relay_mapping(
+            reply_msg_id,
+            owner_user_id=self.owner_user_id,
+            bot_id=self._bot_id(),
+        )
         if not mapping:
             self._safe_send(
                 self.owner_user_id,
@@ -883,7 +1000,13 @@ class RelayBotService:
                     )
                     fwd_mid = int((fwd or {}).get("message_id") or 0)
                     if fwd_mid:
-                        store.save_relay_mapping(fwd_mid, peer_id, target_mid)
+                        store.save_relay_mapping(
+                            fwd_mid,
+                            peer_id,
+                            target_mid,
+                            owner_user_id=self.owner_user_id,
+                            bot_id=self._bot_id(),
+                        )
                     resend_note = "并已补发原消息给你，"
                 except Exception as exc:
                     LOG.warning("Relay resend after allow failed for peer %s: %s", peer_id, exc)
@@ -955,7 +1078,7 @@ def _bootstrap_relay_bot(
         try:
             me = relay_tg.get_me()
             relay_service.bot_info = me
-            relay_service.adblock.relay_bot_username = str(me.get("username") or "").strip() or None
+            relay_service.adblock.register_relay_bot(relay_service.owner_user_id, me.get("username"))
             relay_tg.delete_webhook()
             relay_service.sync_bot_commands()
             LOG.info(
@@ -994,10 +1117,13 @@ def run_relay_loop(
         return
 
     store = relay_service.adblock.store
-    saved_offset = store.get_kv("relay_update_offset")
+    offset_key = relay_service._offset_kv_key()
+    saved_offset = store.get_kv(offset_key)
+    if saved_offset is None and relay_service.legacy_kv_fallback:
+        saved_offset = store.get_kv("relay_update_offset")
     offset: int | None = int(saved_offset) if saved_offset else None
 
-    with ThreadPoolExecutor(max_workers=2, thread_name_prefix="rly") as pool:
+    with ThreadPoolExecutor(max_workers=2, thread_name_prefix=f"rly-{relay_service.owner_user_id}") as pool:
         while not stop_check():
             try:
                 updates = relay_tg.get_updates(
@@ -1007,7 +1133,7 @@ def run_relay_loop(
                 )
                 for upd in updates:
                     offset = int(upd["update_id"]) + 1
-                    store.set_kv("relay_update_offset", str(offset))
+                    store.set_kv(offset_key, str(offset))
                     pool.submit(_safe_relay_dispatch, relay_service, upd)
             except TelegramAPIError as exc:
                 if exc.code in (401, 404):

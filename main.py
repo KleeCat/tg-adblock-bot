@@ -160,12 +160,29 @@ class AdBlockService:
         self._resolve_base_url_dns = resolve_base_url_dns
         self.bot_info: dict[str, Any] = {}
         self.relay_bot_username: str | None = None
+        self.relay_bot_usernames: dict[int, list[str]] = {}
         self._state_lock = threading.Lock()
         self._last_removed_users: dict[int, dict[str, Any]] = {}
         self._wiz_state: dict[int, dict[str, Any]] = {}
         self._model_list_cache: dict[int, tuple[float, list[str]]] = {}
         self._last_key_err_notified: dict[int, float] = {}
         self._last_byok_req_notified: dict[int, float] = {}
+
+    def register_relay_bot(self, owner_user_id: int, username: str | None) -> None:
+        clean_un = str(username or "").lstrip("@").strip()
+        if not clean_un:
+            return
+        uid = int(owner_user_id)
+        with self._state_lock:
+            existing = self.relay_bot_usernames.setdefault(uid, [])
+            if clean_un not in existing:
+                existing.append(clean_un)
+            if not self.relay_bot_username:
+                self.relay_bot_username = clean_un
+
+    def get_relay_bot_usernames(self, owner_user_id: int) -> list[str]:
+        with self._state_lock:
+            return list(self.relay_bot_usernames.get(int(owner_user_id), []))
 
     def allowed_owner_id(self) -> int | None:
         if self.explicit_owner_id:
@@ -976,9 +993,10 @@ class AdBlockService:
         admin_lines = ""
         if self.is_admin(uid):
             admin_lines = "\n• /users — 管理授权用户（<code>/adduser</code> ID 备注、<code>/deluser</code> ID）"
+        relay_uns = self.get_relay_bot_usernames(uid)
         relay_line = (
-            f"• 双向传话筒：✅ 已启用（@{html.escape(self.relay_bot_username)}，共享黑白名单与 AI 配置）\n"
-            if self.relay_bot_username
+            f"• 双向传话筒：✅ 已启用（{', '.join(f'@{html.escape(u)}' for u in relay_uns)}，共享黑白名单与 AI 配置）\n"
+            if relay_uns
             else ""
         )
         text = (
@@ -3196,41 +3214,47 @@ def run_forever() -> None:
         LOG.info("Stopped cleanly.")
         return
 
-    relay_thread: threading.Thread | None = None
-    relay_token = os.environ.get("RELAY_BOT_TOKEN", "").strip()
-    if relay_token:
-        relay_owner_raw = os.environ.get("RELAY_OWNER_USER_ID", "").strip()
-        relay_welcome = os.environ.get("RELAY_WELCOME_TEXT", "").strip()
-        primary_raw = store.get_kv("primary_owner_id") or ""
-        if relay_owner_raw.lstrip("-").isdigit():
-            relay_owner_id: int | None = int(relay_owner_raw)
-        elif explicit_owner:
-            relay_owner_id = explicit_owner
-        elif primary_raw.lstrip("-").isdigit():
-            relay_owner_id = int(primary_raw)
-        else:
-            relay_owner_id = None
+    from relay import RelayBotService, load_relay_configs_from_env, run_relay_loop
 
-        if relay_owner_id is None:
-            LOG.warning("RELAY_BOT_TOKEN is set, but no owner user ID found; relay bot not started")
-        else:
-            from relay import DEFAULT_RELAY_WELCOME, RelayBotService, run_relay_loop
+    primary_raw = store.get_kv("primary_owner_id") or ""
+    fallback_owner = explicit_owner or (int(primary_raw) if primary_raw.lstrip("-").isdigit() else None)
+    relay_configs = load_relay_configs_from_env(os.environ, fallback_owner_id=fallback_owner)
+    relay_threads: list[threading.Thread] = []
+    for cfg in relay_configs:
+        if cfg.share_admin_key and not service.is_admin(cfg.owner_user_id):
+            existing = store.get_allowed_user(cfg.owner_user_id)
+            if existing is None:
+                store.add_allowed_user(
+                    cfg.owner_user_id,
+                    note="双向传话",
+                    daily_llm_limit=0,
+                    share_admin_key=True,
+                )
+                LOG.info("Authorized relay owner %s with shared admin AI key", cfg.owner_user_id)
+            else:
+                if not int(existing.get("share_admin_key") or 0):
+                    store.set_allowed_user_share_key(cfg.owner_user_id, True)
+                    LOG.info("Enabled shared admin AI key for relay owner %s", cfg.owner_user_id)
+                if int(existing.get("daily_llm_limit") or 0) < 0:
+                    store.set_allowed_user_limit(cfg.owner_user_id, 0)
 
-            relay_tg = TelegramClient(relay_token)
-            relay_service = RelayBotService(
-                service,
-                relay_tg,
-                owner_user_id=relay_owner_id,
-                default_welcome=relay_welcome or DEFAULT_RELAY_WELCOME,
-            )
-            relay_thread = threading.Thread(
-                target=run_relay_loop,
-                args=(relay_tg, relay_service),
-                kwargs={"stop_check": lambda: stop},
-                daemon=True,
-                name="relay-bot",
-            )
-            relay_thread.start()
+        relay_tg = TelegramClient(cfg.token)
+        relay_service = RelayBotService(
+            service,
+            relay_tg,
+            owner_user_id=cfg.owner_user_id,
+            default_welcome=cfg.default_welcome,
+            legacy_kv_fallback=cfg.legacy_kv_fallback,
+        )
+        relay_thread = threading.Thread(
+            target=run_relay_loop,
+            args=(relay_tg, relay_service),
+            kwargs={"stop_check": lambda: stop},
+            daemon=True,
+            name=f"relay-bot-{cfg.owner_user_id}{cfg.suffix}",
+        )
+        relay_thread.start()
+        relay_threads.append(relay_thread)
 
     saved_offset = store.get_kv("update_offset")
     offset: int | None = int(saved_offset) if saved_offset else None
@@ -3254,8 +3278,9 @@ def run_forever() -> None:
                 LOG.warning("Polling error: %s", exc)
                 time.sleep(3.0)
 
-    if relay_thread is not None:
-        relay_thread.join(timeout=3.0)
+    deadline = time.monotonic() + 3.0
+    for relay_thread in relay_threads:
+        relay_thread.join(timeout=max(0.0, deadline - time.monotonic()))
     store.close()
     LOG.info("Stopped cleanly.")
 

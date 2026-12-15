@@ -76,8 +76,9 @@ python3 main.py
 
 ## 可选：集成双向传话筒（共享反广告能力）
 
-在 `.env` 中配置 `RELAY_BOT_TOKEN`（以及可选的 `RELAY_OWNER_USER_ID`、`RELAY_WELCOME_TEXT`）后，主程序会在独立守护线程中一并启动双向传话机器人：
+在 `.env` 中配置 `RELAY_BOT_TOKEN`（以及可选的 `RELAY_OWNER_USER_ID`、`RELAY_WELCOME_TEXT`、`RELAY_SHARE_ADMIN_KEY`）后，主程序会在独立守护线程中一并启动双向传话机器人：
 
 - **事前拦截**：陌生人消息先过相同的三层拦截流水线；高置信度广告直接丢进回收站并自动拉黑，不转发打扰主人。
 - **名单与配置打通**：共享同一份 SQLite 白/黑名单、自定义放行词（`/keywords`）与 API 配置（`/apikey`）；主人在双向传话内**回复**任意转发消息即可原样回信并自动加白。
+- **多号并行支持**：可继续添加 `RELAY_BOT_TOKEN_2`、`RELAY_OWNER_USER_ID_2`、`RELAY_WELCOME_TEXT_2`、`RELAY_SHARE_ADMIN_KEY_2=1`（以此类推 `_3`、`_4`）为其他账号挂载独立双向机器人；各号欢迎语、消息映射与黑白名单完全隔离，开启 `RELAY_SHARE_ADMIN_KEY_N=1` 可自动共享主管理员 AI Key。
 - **双向 Bot 管理员指令**：`/status`、`/setwelcome [文案|-]`、`/ban [ID]`（支持回复消息）、`/allow [ID]`（支持回复消息）。

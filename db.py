@@ -116,10 +116,13 @@ class Store:
                 );
 
                 CREATE TABLE IF NOT EXISTS relay_messages (
-                    owner_msg_id INTEGER PRIMARY KEY,
+                    bot_id INTEGER NOT NULL DEFAULT 0,
+                    owner_user_id INTEGER NOT NULL DEFAULT 0,
+                    owner_msg_id INTEGER NOT NULL,
                     peer_id INTEGER NOT NULL,
                     peer_msg_id INTEGER NOT NULL,
-                    created_at INTEGER NOT NULL
+                    created_at INTEGER NOT NULL,
+                    PRIMARY KEY (bot_id, owner_user_id, owner_msg_id)
                 );
                 CREATE INDEX IF NOT EXISTS idx_relay_messages_created_at
                     ON relay_messages(created_at);
@@ -140,6 +143,33 @@ class Store:
             if "share_admin_key" not in au_cols:
                 self._conn.execute(
                     "ALTER TABLE allowed_users ADD COLUMN share_admin_key INTEGER NOT NULL DEFAULT 0"
+                )
+            rm_cols = {
+                str(r["name"])
+                for r in self._conn.execute("PRAGMA table_info(relay_messages)").fetchall()
+            }
+            if "bot_id" not in rm_cols or "owner_user_id" not in rm_cols:
+                self._conn.executescript(
+                    """
+                    CREATE TABLE relay_messages_v2 (
+                        bot_id INTEGER NOT NULL DEFAULT 0,
+                        owner_user_id INTEGER NOT NULL DEFAULT 0,
+                        owner_msg_id INTEGER NOT NULL,
+                        peer_id INTEGER NOT NULL,
+                        peer_msg_id INTEGER NOT NULL,
+                        created_at INTEGER NOT NULL,
+                        PRIMARY KEY (bot_id, owner_user_id, owner_msg_id)
+                    );
+                    INSERT INTO relay_messages_v2 (
+                        bot_id, owner_user_id, owner_msg_id, peer_id, peer_msg_id, created_at
+                    )
+                    SELECT 0, 0, owner_msg_id, peer_id, peer_msg_id, created_at
+                    FROM relay_messages;
+                    DROP TABLE relay_messages;
+                    ALTER TABLE relay_messages_v2 RENAME TO relay_messages;
+                    CREATE INDEX IF NOT EXISTS idx_relay_messages_created_at
+                        ON relay_messages(created_at);
+                    """
                 )
 
     def close(self) -> None:
@@ -671,44 +701,58 @@ class Store:
         peer_id: int,
         peer_msg_id: int,
         *,
+        owner_user_id: int = 0,
+        bot_id: int = 0,
         max_rows: int = 20000,
     ) -> None:
         now = int(time.time())
         with self._lock, self._conn:
             self._conn.execute(
                 """
-                INSERT INTO relay_messages(owner_msg_id, peer_id, peer_msg_id, created_at)
-                VALUES (?, ?, ?, ?)
-                ON CONFLICT(owner_msg_id) DO UPDATE SET
+                INSERT INTO relay_messages(bot_id, owner_user_id, owner_msg_id, peer_id, peer_msg_id, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(bot_id, owner_user_id, owner_msg_id) DO UPDATE SET
                     peer_id=excluded.peer_id,
                     peer_msg_id=excluded.peer_msg_id,
                     created_at=excluded.created_at
                 """,
-                (owner_msg_id, peer_id, peer_msg_id, now),
+                (int(bot_id), int(owner_user_id), int(owner_msg_id), int(peer_id), int(peer_msg_id), now),
             )
             row = self._conn.execute("SELECT COUNT(*) AS cnt FROM relay_messages").fetchone()
             if row and int(row["cnt"]) > max_rows:
                 self._conn.execute(
                     """
                     DELETE FROM relay_messages
-                    WHERE owner_msg_id NOT IN (
-                        SELECT owner_msg_id FROM relay_messages
-                        ORDER BY created_at DESC, owner_msg_id DESC
+                    WHERE rowid NOT IN (
+                        SELECT rowid FROM relay_messages
+                        ORDER BY created_at DESC, rowid DESC
                         LIMIT ?
                     )
                     """,
                     (max_rows,),
                 )
 
-    def get_relay_mapping(self, owner_msg_id: int) -> dict[str, int] | None:
+    def get_relay_mapping(
+        self,
+        owner_msg_id: int,
+        *,
+        owner_user_id: int = 0,
+        bot_id: int = 0,
+    ) -> dict[str, int] | None:
         with self._lock:
             row = self._conn.execute(
-                "SELECT owner_msg_id, peer_id, peer_msg_id, created_at FROM relay_messages WHERE owner_msg_id=?",
-                (owner_msg_id,),
+                """
+                SELECT bot_id, owner_user_id, owner_msg_id, peer_id, peer_msg_id, created_at
+                FROM relay_messages
+                WHERE bot_id=? AND owner_user_id=? AND owner_msg_id=?
+                """,
+                (int(bot_id), int(owner_user_id), int(owner_msg_id)),
             ).fetchone()
             if not row:
                 return None
             return {
+                "bot_id": int(row["bot_id"]),
+                "owner_user_id": int(row["owner_user_id"]),
                 "owner_msg_id": int(row["owner_msg_id"]),
                 "peer_id": int(row["peer_id"]),
                 "peer_msg_id": int(row["peer_msg_id"]),
