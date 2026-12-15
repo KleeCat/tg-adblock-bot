@@ -2970,6 +2970,11 @@ class RelayBotTests(unittest.TestCase):
         finally:
             migrated.close()
 
+    @staticmethod
+    def _fake_bot_token(bot_id: int, label: str) -> str:
+        # Dynamically constructed dummy token (not a real secret; avoids literal ":AA..." scanner false positives)
+        return f"{bot_id}:" + "TEST_DUMMY_" + label + "_" + "0" * 20
+
     def _make_polling_client_factory(self, specs: dict[str, dict[str, Any]]) -> tuple[Any, list[Any]]:
         created: list[Any] = []
 
@@ -3014,10 +3019,10 @@ class RelayBotTests(unittest.TestCase):
         return factory, created
 
     def test_user_self_service_relay_bind_revoke_prompt_and_unbind(self) -> None:
-        tok_1 = "7110000001:AAFakeRelayTokenFirstValid1234567890"
-        tok_1_revoked = "7110000001:AAFakeRelayTokenRevokedNew1234567890"
-        tok_401 = "7110000002:AAFakeRelayTokenBad401ValidLen123456"
-        tok_self = "900000001:AAFakeSelfBotTokenValidLength1234567"
+        tok_1 = self._fake_bot_token(7110000001, "one")
+        tok_1_revoked = self._fake_bot_token(7110000001, "one_new")
+        tok_401 = self._fake_bot_token(7110000002, "bad401")
+        tok_self = self._fake_bot_token(900000001, "self")
         specs = {
             tok_1: {"id": 7110000001, "username": "user_one_relay_bot"},
             tok_1_revoked: {"id": 7110000001, "username": "user_one_relay_bot"},
@@ -3133,8 +3138,8 @@ class RelayBotTests(unittest.TestCase):
         self.assertEqual(svc.get_relay_bot_usernames(10001), [])
 
     def test_deluser_revokes_and_stops_user_relay_bots(self) -> None:
-        tok_g2 = "7220000002:AAFakeGuestTwoRelayTokenValid123456"
-        tok_g3 = "7330000003:AAFakeGuestThreeRelayTokenValid1234"
+        tok_g2 = self._fake_bot_token(7220000002, "g2")
+        tok_g3 = self._fake_bot_token(7330000003, "g3")
         specs = {
             tok_g2: {"id": 7220000002, "username": "guest2_relay_bot"},
             tok_g3: {"id": 7330000003, "username": "guest3_relay_bot"},
@@ -3187,8 +3192,8 @@ class RelayBotTests(unittest.TestCase):
         self.assertEqual(svc.get_relay_bot_usernames(30003), [])
 
     def test_relay_manager_hot_start_replace_and_stop(self) -> None:
-        tok_db = "7440000004:AAFakeManagerDbBotTokenValid123456"
-        tok_env = "7550000005:AAFakeManagerEnvBotTokenValid12345"
+        tok_db = self._fake_bot_token(7440000004, "db")
+        tok_env = self._fake_bot_token(7550000005, "env")
         specs = {
             tok_db: {"id": 7440000004, "username": "mgr_db_bot"},
             tok_env: {"id": 7550000005, "username": "mgr_env_bot"},
