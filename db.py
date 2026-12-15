@@ -126,6 +126,17 @@ class Store:
                 );
                 CREATE INDEX IF NOT EXISTS idx_relay_messages_created_at
                     ON relay_messages(created_at);
+
+                CREATE TABLE IF NOT EXISTS user_relay_bots (
+                    bot_id INTEGER PRIMARY KEY,
+                    owner_user_id INTEGER NOT NULL,
+                    bot_token TEXT NOT NULL UNIQUE,
+                    bot_username TEXT NOT NULL DEFAULT '',
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_user_relay_bots_owner
+                    ON user_relay_bots(owner_user_id);
                 """
             )
             cols = {
@@ -758,3 +769,69 @@ class Store:
                 "peer_msg_id": int(row["peer_msg_id"]),
                 "created_at": int(row["created_at"]),
             }
+
+    def upsert_user_relay_bot(
+        self,
+        owner_user_id: int,
+        bot_id: int,
+        bot_token: str,
+        bot_username: str = "",
+    ) -> None:
+        now = int(time.time())
+        clean_un = str(bot_username or "").lstrip("@").strip()
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO user_relay_bots(bot_id, owner_user_id, bot_token, bot_username, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(bot_id) DO UPDATE SET
+                    owner_user_id=excluded.owner_user_id,
+                    bot_token=excluded.bot_token,
+                    bot_username=excluded.bot_username,
+                    updated_at=excluded.updated_at
+                """,
+                (int(bot_id), int(owner_user_id), str(bot_token).strip(), clean_un, now, now),
+            )
+
+    def get_user_relay_bot(self, bot_id: int) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM user_relay_bots WHERE bot_id=?",
+                (int(bot_id),),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def list_user_relay_bots(self, owner_user_id: int | None = None) -> list[dict[str, Any]]:
+        with self._lock:
+            if owner_user_id is None:
+                rows = self._conn.execute(
+                    "SELECT * FROM user_relay_bots ORDER BY created_at ASC, bot_id ASC"
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM user_relay_bots WHERE owner_user_id=? ORDER BY created_at ASC, bot_id ASC",
+                    (int(owner_user_id),),
+                ).fetchall()
+            return [dict(r) for r in rows]
+
+    def delete_user_relay_bot(self, owner_user_id: int, bot_id: int) -> bool:
+        with self._lock, self._conn:
+            cur = self._conn.execute(
+                "DELETE FROM user_relay_bots WHERE owner_user_id=? AND bot_id=?",
+                (int(owner_user_id), int(bot_id)),
+            )
+            return cur.rowcount > 0
+
+    def delete_all_user_relay_bots(self, owner_user_id: int) -> list[int]:
+        with self._lock, self._conn:
+            rows = self._conn.execute(
+                "SELECT bot_id FROM user_relay_bots WHERE owner_user_id=?",
+                (int(owner_user_id),),
+            ).fetchall()
+            bot_ids = [int(r["bot_id"]) for r in rows]
+            if bot_ids:
+                self._conn.execute(
+                    "DELETE FROM user_relay_bots WHERE owner_user_id=?",
+                    (int(owner_user_id),),
+                )
+            return bot_ids

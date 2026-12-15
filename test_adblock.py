@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import tempfile
+import time
 import unittest
 import urllib.error
 from pathlib import Path
@@ -20,7 +21,7 @@ from detector import (
     validate_base_url,
 )
 from main import AdBlockService, bootstrap_bot
-from relay import DEFAULT_RELAY_WELCOME, RELAY_CONNECTION_ID, RelayBotService, load_relay_configs_from_env
+from relay import DEFAULT_RELAY_WELCOME, RELAY_CONNECTION_ID, RelayBotConfig, RelayBotService, RelayManager, load_relay_configs_from_env
 from tg_api import TelegramAPIError
 
 
@@ -2968,6 +2969,260 @@ class RelayBotTests(unittest.TestCase):
             self.assertEqual(m2["peer_id"], 62002)
         finally:
             migrated.close()
+
+    def _make_polling_client_factory(self, specs: dict[str, dict[str, Any]]) -> tuple[Any, list[Any]]:
+        created: list[Any] = []
+
+        class _PollingFakeRelayTG(FakeRelayTG):
+            def __init__(self, tok: str, spec: dict[str, Any]) -> None:
+                super().__init__(
+                    username=str(spec.get("username") or "user_relay_bot"),
+                    bot_id=int(spec.get("id") or 7110000001),
+                )
+                self._tok = tok
+                self._spec = spec
+                self.deleted_webhook = False
+
+            def get_me(self) -> dict[str, Any]:
+                if self._spec.get("error"):
+                    raise self._spec["error"]
+                return {
+                    "id": self._bot_id,
+                    "username": self._username,
+                    "is_bot": bool(self._spec.get("is_bot", True)),
+                }
+
+            def delete_webhook(self) -> bool:
+                self.deleted_webhook = True
+                return True
+
+            def get_updates(
+                self,
+                offset: int | None = None,
+                timeout: int = 25,
+                allowed_updates: list[str] | None = None,
+            ) -> list[dict[str, Any]]:
+                time.sleep(0.01)
+                return []
+
+        def factory(tok: str) -> Any:
+            spec = specs.get(tok, {"id": 7110000099, "username": "unknown_bot"})
+            inst = _PollingFakeRelayTG(tok, spec)
+            created.append(inst)
+            return inst
+
+        return factory, created
+
+    def test_user_self_service_relay_bind_revoke_prompt_and_unbind(self) -> None:
+        tok_1 = "7110000001:AAFakeRelayTokenFirstValid1234567890"
+        tok_1_revoked = "7110000001:AAFakeRelayTokenRevokedNew1234567890"
+        tok_401 = "7110000002:AAFakeRelayTokenBad401ValidLen123456"
+        tok_self = "900000001:AAFakeSelfBotTokenValidLength1234567"
+        specs = {
+            tok_1: {"id": 7110000001, "username": "user_one_relay_bot"},
+            tok_1_revoked: {"id": 7110000001, "username": "user_one_relay_bot"},
+            tok_401: {
+                "id": 7110000002,
+                "username": "bad401_bot",
+                "error": TelegramAPIError("getMe", 401, "Unauthorized"),
+            },
+            tok_self: {"id": 900000001, "username": "example_adblock_bot"},
+        }
+        factory, created_clients = self._make_polling_client_factory(specs)
+        svc = AdBlockService(
+            self.store,
+            self.tg,  # type: ignore[arg-type]
+            self.clf,  # type: ignore[arg-type]
+            explicit_owner_id=10001,
+            relay_client_factory=factory,
+        )
+        svc.bot_info = {"id": 900000001, "username": "example_adblock_bot", "can_connect_to_business": True}
+        manager = RelayManager(svc, client_factory=factory, poll_timeout=1)
+        svc.relay_manager = manager
+        self.addCleanup(manager.stop_all, 2.0)
+
+        self.store.add_allowed_user(20002, display_name="Guest2", note="访客2")
+
+        # 1. Open /relay panel and click bind -> shows Revoke Token prompt
+        svc.handle_bot_message({"chat": {"id": 10001, "type": "private"}, "from": {"id": 10001}, "message_id": 1, "text": "/relay"})
+        self.assertIn("0/3", self.tg.sent_messages[-1]["text"])
+        self.assertIn("Revoke current token", self.tg.sent_messages[-1]["text"])
+
+        svc.handle_callback_query(
+            {
+                "id": "cb_radd",
+                "from": {"id": 10001},
+                "data": "relay:add",
+                "message": {"chat": {"id": 10001}, "message_id": len(self.tg.sent_messages)},
+            }
+        )
+        prompt_html = self.tg.edited_messages[-1]["text"]
+        self.assertIn("Revoke", prompt_html)
+        self.assertIn("@BotFather", prompt_html)
+
+        # 2. Invalid token format -> deleted + prompt retained without echoing input
+        bad_secret = "not-a-valid-bot-token-text"
+        svc.handle_bot_message({"chat": {"id": 10001, "type": "private"}, "from": {"id": 10001}, "message_id": 2, "text": bad_secret})
+        self.assertIn((10001, 2), self.tg.deleted_bot_messages)
+        self.assertIn("格式无效", self.tg.sent_messages[-1]["text"])
+        self.assertNotIn(bad_secret, self.tg.sent_messages[-1]["text"])
+
+        # 3. 401 revoked/invalid token -> deleted + prompt retained + token never echoed
+        svc.handle_bot_message({"chat": {"id": 10001, "type": "private"}, "from": {"id": 10001}, "message_id": 3, "text": tok_401})
+        self.assertIn((10001, 3), self.tg.deleted_bot_messages)
+        self.assertIn("HTTP 401", self.tg.sent_messages[-1]["text"])
+        self.assertNotIn(tok_401, self.tg.sent_messages[-1]["text"])
+
+        # 4. Self-bot token rejected
+        svc.handle_bot_message({"chat": {"id": 10001, "type": "private"}, "from": {"id": 10001}, "message_id": 4, "text": tok_self})
+        self.assertIn("主机器人本身", self.tg.sent_messages[-1]["text"])
+        self.assertNotIn(tok_self, self.tg.sent_messages[-1]["text"])
+
+        # 5. Valid token -> auto-deleted, webhook cleared, persisted, hot-started, visible in /status
+        svc.handle_bot_message({"chat": {"id": 10001, "type": "private"}, "from": {"id": 10001}, "message_id": 5, "text": tok_1})
+        self.assertIn((10001, 5), self.tg.deleted_bot_messages)
+        self.assertIn("@user_one_relay_bot", self.tg.sent_messages[-1]["text"])
+        self.assertIn("已绑定并立即上线", self.tg.sent_messages[-1]["text"])
+        self.assertNotIn(tok_1, self.tg.sent_messages[-1]["text"])
+        self.assertTrue(any(c.deleted_webhook for c in created_clients))
+        rec = self.store.get_user_relay_bot(7110000001)
+        assert rec is not None
+        self.assertEqual(int(rec["owner_user_id"]), 10001)
+        self.assertEqual(rec["bot_token"], tok_1)
+        self.assertIn("user_one_relay_bot", svc.get_relay_bot_usernames(10001))
+        status_txt, _ = svc._build_status_view(10001)
+        self.assertIn("@user_one_relay_bot", status_txt)
+
+        # 6. Another user cannot hijack the already-bound bot
+        svc.handle_bot_message(
+            {"chat": {"id": 20002, "type": "private"}, "from": {"id": 20002}, "message_id": 6, "text": f"/addrelay {tok_1}"}
+        )
+        self.assertIn((20002, 6), self.tg.deleted_bot_messages)
+        self.assertIn("已绑定到其他账号", self.tg.sent_messages[-1]["text"])
+
+        # 7. Same owner can replace with a newly revoked token in-place
+        svc.handle_bot_message(
+            {"chat": {"id": 10001, "type": "private"}, "from": {"id": 10001}, "message_id": 7, "text": f"/addrelay {tok_1_revoked}"}
+        )
+        self.assertIn((10001, 7), self.tg.deleted_bot_messages)
+        self.assertIn("已更新 Token 并重启上线", self.tg.sent_messages[-1]["text"])
+        self.assertNotIn(tok_1_revoked, self.tg.sent_messages[-1]["text"])
+        self.assertEqual(len(self.store.list_user_relay_bots(10001)), 1)
+        self.assertEqual(self.store.get_user_relay_bot(7110000001)["bot_token"], tok_1_revoked)  # type: ignore[index]
+
+        # 8. Unbind via relay:del -> relay:delok stops and deletes
+        svc.handle_callback_query(
+            {
+                "id": "cb_rdel",
+                "from": {"id": 10001},
+                "data": "relay:del:7110000001",
+                "message": {"chat": {"id": 10001}, "message_id": 20},
+            }
+        )
+        self.assertIn("确认解绑", self.tg.edited_messages[-1]["text"])
+        svc.handle_callback_query(
+            {
+                "id": "cb_rdelok",
+                "from": {"id": 10001},
+                "data": "relay:delok:7110000001",
+                "message": {"chat": {"id": 10001}, "message_id": 20},
+            }
+        )
+        self.assertIsNone(self.store.get_user_relay_bot(7110000001))
+        self.assertIsNone(manager.get_bot_entry(7110000001))
+        self.assertEqual(svc.get_relay_bot_usernames(10001), [])
+
+    def test_deluser_revokes_and_stops_user_relay_bots(self) -> None:
+        tok_g2 = "7220000002:AAFakeGuestTwoRelayTokenValid123456"
+        tok_g3 = "7330000003:AAFakeGuestThreeRelayTokenValid1234"
+        specs = {
+            tok_g2: {"id": 7220000002, "username": "guest2_relay_bot"},
+            tok_g3: {"id": 7330000003, "username": "guest3_relay_bot"},
+        }
+        factory, _created = self._make_polling_client_factory(specs)
+        svc = AdBlockService(
+            self.store,
+            self.tg,  # type: ignore[arg-type]
+            self.clf,  # type: ignore[arg-type]
+            explicit_owner_id=10001,
+            relay_client_factory=factory,
+        )
+        manager = RelayManager(svc, client_factory=factory, poll_timeout=1)
+        svc.relay_manager = manager
+        self.addCleanup(manager.stop_all, 2.0)
+
+        self.store.add_allowed_user(20002, display_name="Guest2", note="G2")
+        self.store.add_allowed_user(30003, display_name="Guest3", note="G3")
+
+        svc.handle_bot_message(
+            {"chat": {"id": 20002, "type": "private"}, "from": {"id": 20002}, "message_id": 11, "text": f"/addrelay {tok_g2}"}
+        )
+        svc.handle_bot_message(
+            {"chat": {"id": 30003, "type": "private"}, "from": {"id": 30003}, "message_id": 12, "text": f"/addrelay {tok_g3}"}
+        )
+        self.assertEqual(len(self.store.list_user_relay_bots(20002)), 1)
+        self.assertEqual(len(self.store.list_user_relay_bots(30003)), 1)
+
+        # Remove 20002 via /deluser -> revokes DB row and stops bot, leaving 30003 intact
+        svc.handle_bot_message(
+            {"chat": {"id": 10001, "type": "private"}, "from": {"id": 10001}, "message_id": 13, "text": "/deluser 20002"}
+        )
+        self.assertEqual(self.store.list_user_relay_bots(20002), [])
+        self.assertEqual(manager.list_owner_entries(20002), [])
+        self.assertEqual(svc.get_relay_bot_usernames(20002), [])
+        self.assertEqual(len(self.store.list_user_relay_bots(30003)), 1)
+        self.assertIsNotNone(manager.get_bot_entry(7330000003))
+
+        # Remove 30003 via inline button deluser_p -> also revokes DB row and stops bot
+        svc.handle_callback_query(
+            {
+                "id": "cb_deluser3",
+                "from": {"id": 10001},
+                "data": "deluser_p:30003",
+                "message": {"chat": {"id": 10001}, "message_id": 50},
+            }
+        )
+        self.assertEqual(self.store.list_user_relay_bots(30003), [])
+        self.assertEqual(manager.list_owner_entries(30003), [])
+        self.assertEqual(svc.get_relay_bot_usernames(30003), [])
+
+    def test_relay_manager_hot_start_replace_and_stop(self) -> None:
+        tok_db = "7440000004:AAFakeManagerDbBotTokenValid123456"
+        tok_env = "7550000005:AAFakeManagerEnvBotTokenValid12345"
+        specs = {
+            tok_db: {"id": 7440000004, "username": "mgr_db_bot"},
+            tok_env: {"id": 7550000005, "username": "mgr_env_bot"},
+        }
+        factory, _created = self._make_polling_client_factory(specs)
+        manager = RelayManager(self.svc, client_factory=factory, poll_timeout=1)
+
+        ok_db, _ = manager.start_bot(RelayBotConfig(token=tok_db, owner_user_id=10001), source="db")
+        ok_env, _ = manager.start_bot(RelayBotConfig(token=tok_env, owner_user_id=10001), source="env")
+        self.assertTrue(ok_db)
+        self.assertTrue(ok_env)
+
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            if set(self.svc.get_relay_bot_usernames(10001)) >= {"mgr_db_bot", "mgr_env_bot"}:
+                break
+            time.sleep(0.02)
+        self.assertEqual(set(self.svc.get_relay_bot_usernames(10001)), {"mgr_db_bot", "mgr_env_bot"})
+
+        # DB start cannot override static env entry
+        ok_dup, msg_dup = manager.start_bot(RelayBotConfig(token=tok_env, owner_user_id=10001), source="db")
+        self.assertFalse(ok_dup)
+        self.assertIn("静态托管", msg_dup)
+
+        # Stopping env without allow_env is refused; stopping db unregisters immediately
+        self.assertFalse(manager.stop_bot(7550000005))
+        self.assertTrue(manager.stop_bot(7440000004))
+        self.assertNotIn("mgr_db_bot", self.svc.get_relay_bot_usernames(10001))
+        self.assertIn("mgr_env_bot", self.svc.get_relay_bot_usernames(10001))
+
+        threads = [e.thread for e in manager._entries.values()]
+        manager.stop_all(timeout=2.0)
+        for t in threads:
+            self.assertFalse(t.is_alive())
 
 
 if __name__ == "__main__":

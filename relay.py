@@ -43,6 +43,15 @@ RELAY_OWNER_COMMANDS: list[dict[str, str]] = [
 
 _TG_USER_LINK_RE = re.compile(r'<a href="tg://user\?id=-?\d+">(.*?)</a>')
 _RELAY_TOKEN_INDEXED_RE = re.compile(r"^RELAY_BOT_TOKEN_([1-9]\d*)$")
+RELAY_BOT_TOKEN_RE = re.compile(r"^(\d{6,15}):([A-Za-z0-9_-]{25,100})$")
+
+
+def parse_bot_token(raw: str) -> tuple[int, str] | None:
+    token = str(raw or "").strip()
+    m = RELAY_BOT_TOKEN_RE.match(token)
+    if not m:
+        return None
+    return int(m.group(1)), token
 
 
 @dataclass(frozen=True)
@@ -1112,6 +1121,7 @@ def run_relay_loop(
     relay_service: RelayBotService,
     *,
     stop_check: Callable[[], bool],
+    poll_timeout: int = 10,
 ) -> None:
     if not _bootstrap_relay_bot(relay_tg, relay_service, stop_check=stop_check):
         return
@@ -1128,10 +1138,12 @@ def run_relay_loop(
             try:
                 updates = relay_tg.get_updates(
                     offset=offset,
-                    timeout=25,
+                    timeout=poll_timeout,
                     allowed_updates=["message", "edited_message", "callback_query"],
                 )
                 for upd in updates:
+                    if stop_check():
+                        break
                     offset = int(upd["update_id"]) + 1
                     store.set_kv(offset_key, str(offset))
                     pool.submit(_safe_relay_dispatch, relay_service, upd)
@@ -1150,3 +1162,219 @@ def run_relay_loop(
                 _sleep_interruptibly(3.0, stop_check, time.sleep)
 
     LOG.info("Relay loop stopped cleanly.")
+
+
+@dataclass
+class _ManagedRelay:
+    bot_id: int
+    owner_user_id: int
+    username: str
+    token: str
+    source: str
+    stop_event: threading.Event
+    thread: threading.Thread
+    service: RelayBotService
+
+
+class RelayManager:
+    """Lifecycle manager for static (.env) and dynamic (DB) two-way relay bots."""
+
+    def __init__(
+        self,
+        adblock: AdBlockService,
+        *,
+        client_factory: Callable[[str], Any] | None = None,
+        poll_timeout: int = 10,
+    ) -> None:
+        if client_factory is None:
+            from tg_api import TelegramClient
+
+            client_factory = TelegramClient
+        self.adblock = adblock
+        self.client_factory = client_factory
+        self.poll_timeout = max(1, int(poll_timeout))
+        self._global_stop = threading.Event()
+        self._lock = threading.Lock()
+        self._entries: dict[int, _ManagedRelay] = {}
+
+    @staticmethod
+    def _entry_username(entry: _ManagedRelay) -> str:
+        runtime_un = str(entry.service.bot_info.get("username") or "").lstrip("@").strip()
+        return runtime_un or entry.username
+
+    @classmethod
+    def _entry_summary(cls, entry: _ManagedRelay) -> dict[str, Any]:
+        return {
+            "bot_id": entry.bot_id,
+            "owner_user_id": entry.owner_user_id,
+            "username": cls._entry_username(entry),
+            "source": entry.source,
+            "running": entry.thread.is_alive() and not entry.stop_event.is_set(),
+        }
+
+    def _is_username_held_locked(self, owner_user_id: int, username: str) -> bool:
+        if not username:
+            return False
+        for entry in self._entries.values():
+            if entry.owner_user_id != owner_user_id:
+                continue
+            runtime_un = str(entry.service.bot_info.get("username") or "").lstrip("@").strip()
+            if username in (entry.username, runtime_un):
+                return True
+        return False
+
+    def get_bot_entry(self, bot_id: int) -> dict[str, Any] | None:
+        with self._lock:
+            entry = self._entries.get(int(bot_id))
+            return self._entry_summary(entry) if entry else None
+
+    def list_owner_entries(self, owner_user_id: int) -> list[dict[str, Any]]:
+        uid = int(owner_user_id)
+        with self._lock:
+            matched = [self._entry_summary(e) for e in self._entries.values() if e.owner_user_id == uid]
+        matched.sort(key=lambda item: (0 if item["source"] == "env" else 1, item["bot_id"]))
+        return matched
+
+    def start_bot(
+        self,
+        cfg: RelayBotConfig,
+        *,
+        source: str = "db",
+        bot_id: int | None = None,
+        preverified_me: dict[str, Any] | None = None,
+    ) -> tuple[bool, str]:
+        if self._global_stop.is_set():
+            return False, "服务正在停止。"
+
+        if preverified_me and str(preverified_me.get("id") or "").lstrip("-").isdigit():
+            resolved_bot_id = int(preverified_me["id"])
+        elif bot_id:
+            resolved_bot_id = int(bot_id)
+        else:
+            parsed = parse_bot_token(cfg.token)
+            if parsed is not None:
+                resolved_bot_id = parsed[0]
+            else:
+                prefix = cfg.token.split(":", 1)[0].strip()
+                resolved_bot_id = int(prefix) if prefix.isdigit() else 0
+
+        main_bid = int(self.adblock.bot_info.get("id") or 0)
+        if resolved_bot_id and main_bid and resolved_bot_id == main_bid:
+            return False, "不能绑定当前广告拦截主机器人本身作为双向机器人。"
+
+        init_un = ""
+        if preverified_me:
+            init_un = str(preverified_me.get("username") or "").lstrip("@").strip()
+
+        with self._lock:
+            existing = self._entries.get(resolved_bot_id) if resolved_bot_id else None
+            if existing is not None:
+                if existing.owner_user_id != cfg.owner_user_id:
+                    return False, "该机器人已绑定到其他账号。"
+                if existing.source == "env" and source != "env":
+                    return False, "该机器人已由服务器环境变量静态托管。"
+                if existing.token == cfg.token and existing.thread.is_alive() and not existing.stop_event.is_set():
+                    return True, "already_running"
+                existing.stop_event.set()
+
+            stop_event = threading.Event()
+            relay_tg = self.client_factory(cfg.token)
+            relay_service = RelayBotService(
+                self.adblock,
+                relay_tg,
+                owner_user_id=cfg.owner_user_id,
+                default_welcome=cfg.default_welcome,
+                legacy_kv_fallback=cfg.legacy_kv_fallback,
+            )
+            if preverified_me:
+                relay_service.bot_info = dict(preverified_me)
+                if init_un:
+                    self.adblock.register_relay_bot(cfg.owner_user_id, init_un)
+
+            def _run_entry(ent: _ManagedRelay, tg_client: Any) -> None:
+                try:
+                    run_relay_loop(
+                        tg_client,
+                        ent.service,
+                        stop_check=lambda: self._global_stop.is_set() or ent.stop_event.is_set(),
+                        poll_timeout=self.poll_timeout,
+                    )
+                finally:
+                    runtime_un = str(ent.service.bot_info.get("username") or "").lstrip("@").strip()
+                    to_unreg: list[str] = []
+                    with self._lock:
+                        if self._entries.get(ent.bot_id) is ent:
+                            self._entries.pop(ent.bot_id, None)
+                        for candidate in (ent.username, runtime_un):
+                            if candidate and candidate not in to_unreg and not self._is_username_held_locked(
+                                ent.owner_user_id, candidate
+                            ):
+                                to_unreg.append(candidate)
+                    for un in to_unreg:
+                        self.adblock.unregister_relay_bot(ent.owner_user_id, un)
+
+            entry = _ManagedRelay(
+                bot_id=resolved_bot_id,
+                owner_user_id=cfg.owner_user_id,
+                username=init_un,
+                token=cfg.token,
+                source=source,
+                stop_event=stop_event,
+                thread=threading.Thread(),
+                service=relay_service,
+            )
+            thread = threading.Thread(
+                target=_run_entry,
+                args=(entry, relay_tg),
+                daemon=True,
+                name=f"relay-bot-{cfg.owner_user_id}-{resolved_bot_id}",
+            )
+            entry.thread = thread
+            self._entries[resolved_bot_id] = entry
+            thread.start()
+            return True, "started"
+
+    def stop_bot(self, bot_id: int, *, allow_env: bool = False) -> bool:
+        bid = int(bot_id)
+        to_unreg: list[str] = []
+        owner_id = 0
+        with self._lock:
+            entry = self._entries.get(bid)
+            if entry is None:
+                return False
+            if entry.source == "env" and not allow_env:
+                return False
+            self._entries.pop(bid, None)
+            entry.stop_event.set()
+            owner_id = entry.owner_user_id
+            runtime_un = str(entry.service.bot_info.get("username") or "").lstrip("@").strip()
+            for candidate in (entry.username, runtime_un):
+                if candidate and candidate not in to_unreg and not self._is_username_held_locked(owner_id, candidate):
+                    to_unreg.append(candidate)
+        for un in to_unreg:
+            self.adblock.unregister_relay_bot(owner_id, un)
+        return True
+
+    def stop_owner_bots(self, owner_user_id: int) -> int:
+        uid = int(owner_user_id)
+        with self._lock:
+            target_ids = [
+                bid
+                for bid, entry in self._entries.items()
+                if entry.owner_user_id == uid and entry.source == "db"
+            ]
+        stopped = 0
+        for bid in target_ids:
+            if self.stop_bot(bid, allow_env=False):
+                stopped += 1
+        return stopped
+
+    def stop_all(self, timeout: float = 3.0) -> None:
+        self._global_stop.set()
+        with self._lock:
+            entries = list(self._entries.values())
+            for entry in entries:
+                entry.stop_event.set()
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        for entry in entries:
+            entry.thread.join(timeout=max(0.0, deadline - time.monotonic()))

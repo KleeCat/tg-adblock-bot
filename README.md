@@ -80,5 +80,5 @@ python3 main.py
 
 - **事前拦截**：陌生人消息先过相同的三层拦截流水线；高置信度广告直接丢进回收站并自动拉黑，不转发打扰主人。
 - **名单与配置打通**：共享同一份 SQLite 白/黑名单、自定义放行词（`/keywords`）与 API 配置（`/apikey`）；主人在双向传话内**回复**任意转发消息即可原样回信并自动加白。
-- **多号并行支持**：可继续添加 `RELAY_BOT_TOKEN_2`、`RELAY_OWNER_USER_ID_2`、`RELAY_WELCOME_TEXT_2`、`RELAY_SHARE_ADMIN_KEY_2=1`（以此类推 `_3`、`_4`）为其他账号挂载独立双向机器人；各号欢迎语、消息映射与黑白名单完全隔离，开启 `RELAY_SHARE_ADMIN_KEY_N=1` 可自动共享主管理员 AI Key。
+- **多号并行与自助接入**：除了在 `.env` 配置 `RELAY_BOT_TOKEN_2`、`RELAY_OWNER_USER_ID_2`、`RELAY_WELCOME_TEXT_2`、`RELAY_SHARE_ADMIN_KEY_2=1`（以此类推 `_3`、`_4`）外，已授权用户在主机器人控制台点击 **📮 双向传话** 或发送 `/relay`、`/addrelay` 也可自助绑定自己的双向 Bot Token（每人最多 3 个，绑定前提示先在 `@BotFather` 执行 **Revoke current token**），提交后自动删除明文 Token 消息并热启动上线；管理员移除用户时自动下线其名下双向机器人。
 - **双向 Bot 管理员指令**：`/status`、`/setwelcome [文案|-]`、`/ban [ID]`（支持回复消息）、`/allow [ID]`（支持回复消息）。

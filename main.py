@@ -38,6 +38,7 @@ LOG = logging.getLogger("tg-adblock")
 DEFAULT_BOT_COMMANDS: list[dict[str, str]] = [
     {"command": "status", "description": "打开拦截控制台与运行状态"},
     {"command": "apikey", "description": "配置或测试自有 API Key"},
+    {"command": "relay", "description": "绑定或管理我的双向传话机器人"},
     {"command": "recent", "description": "查看最近 10 条回收站拦截记录"},
     {"command": "whitelist", "description": "查看或管理白名单"},
     {"command": "blacklist", "description": "查看或管理黑名单"},
@@ -48,6 +49,7 @@ DEFAULT_BOT_COMMANDS: list[dict[str, str]] = [
 ADMIN_BOT_COMMANDS: list[dict[str, str]] = [
     {"command": "status", "description": "打开拦截控制台与运行状态"},
     {"command": "apikey", "description": "配置或测试自有 API Key"},
+    {"command": "relay", "description": "绑定或管理我的双向传话机器人"},
     {"command": "recent", "description": "查看最近 10 条回收站拦截记录"},
     {"command": "whitelist", "description": "查看或管理白名单"},
     {"command": "blacklist", "description": "查看或管理黑名单"},
@@ -104,6 +106,7 @@ AUTO_DETECT_FALLBACK_MODELS = ("gpt-4o-mini", "gpt-5-mini", "gpt-4.1-mini", "dee
 
 _TG_USER_LINK_RE = re.compile(r'<a href="tg://user\?id=-?\d+">(.*?)</a>')
 _CN_TZ = timezone(timedelta(hours=8))
+MAX_USER_RELAY_BOTS = 3
 
 
 def _today_key() -> str:
@@ -146,6 +149,8 @@ class AdBlockService:
         cold_start_max_messages: int = 6,
         classifier_factory: Callable[..., Any] | None = None,
         resolve_base_url_dns: bool = True,
+        relay_manager: Any = None,
+        relay_client_factory: Callable[[str], Any] | None = None,
     ) -> None:
         self.store = store
         self.tg = tg
@@ -158,6 +163,8 @@ class AdBlockService:
         self.cold_start_max_messages = cold_start_max_messages
         self._classifier_factory: Callable[..., Any] = classifier_factory or OpenAIClassifier
         self._resolve_base_url_dns = resolve_base_url_dns
+        self.relay_manager = relay_manager
+        self._relay_client_factory: Callable[[str], Any] = relay_client_factory or TelegramClient
         self.bot_info: dict[str, Any] = {}
         self.relay_bot_username: str | None = None
         self.relay_bot_usernames: dict[int, list[str]] = {}
@@ -179,6 +186,21 @@ class AdBlockService:
                 existing.append(clean_un)
             if not self.relay_bot_username:
                 self.relay_bot_username = clean_un
+
+    def unregister_relay_bot(self, owner_user_id: int, username: str | None) -> None:
+        clean_un = str(username or "").lstrip("@").strip()
+        if not clean_un:
+            return
+        uid = int(owner_user_id)
+        with self._state_lock:
+            existing = self.relay_bot_usernames.get(uid)
+            if existing and clean_un in existing:
+                existing.remove(clean_un)
+                if not existing:
+                    self.relay_bot_usernames.pop(uid, None)
+            if self.relay_bot_username == clean_un:
+                all_remaining = [u for uns in self.relay_bot_usernames.values() for u in uns]
+                self.relay_bot_username = all_remaining[0] if all_remaining else None
 
     def get_relay_bot_usernames(self, owner_user_id: int) -> list[str]:
         with self._state_lock:
@@ -1012,13 +1034,16 @@ class AdBlockService:
             f"• 白名单人数：<b>{st['trusted']}</b> | 黑名单人数：<b>{st['blocked']}</b>\n\n"
             "<b>管理指令</b>：\n"
             "• /apikey — 配置/测试/清除自有 API Key（不占默认额度）\n"
+            "• /relay — 绑定或管理我的双向传话机器人（共享黑白名单与 AI）\n"
             "• /keywords — 管理流媒体与自定义白名单放行词\n"
             "• /recent — 查看最近 10 条回收站拦截记录\n"
             "• /whitelist — 查看或移出白名单（<code>/allow</code> ID 手动添加）\n"
             "• /blacklist — 查看或移出黑名单（<code>/ban</code> ID 手动添加）"
             f"{admin_lines}"
         )
+        relay_btn_label = f"📮 双向传话 ({len(relay_uns)})" if relay_uns else "📮 双向传话"
         row2 = [
+            {"text": relay_btn_label, "callback_data": "nav:relay"},
             {"text": f"🏷️ 放行词 ({len(user_kws)})", "callback_data": "nav:keywords"},
             {
                 "text": "🚫 自动拉黑：开" if auto_ban else "⚪ 自动拉黑：关",
@@ -1928,6 +1953,211 @@ class AdBlockService:
         markup = {"inline_keyboard": [[{"text": "❌ 取消并返回", "callback_data": "nav:keywords"}]]}
         return text, markup
 
+    def _build_relay_view(self, uid: int, *, notice: str = "") -> tuple[str, dict[str, Any]]:
+        env_entries = (
+            [e for e in self.relay_manager.list_owner_entries(uid) if e["source"] == "env"]
+            if self.relay_manager is not None
+            else []
+        )
+        db_bots = self.store.list_user_relay_bots(uid)
+        lines = [f"📮 <b>我的双向传话机器人</b>（自助额度：{len(db_bots)}/{MAX_USER_RELAY_BOTS}）"]
+        if notice:
+            lines.append(f"\n{notice}")
+
+        if env_entries or db_bots:
+            lines.append("\n<b>当前已接入：</b>")
+            for ent in env_entries:
+                bid = int(ent["bot_id"])
+                un = str(ent.get("username") or "").lstrip("@").strip()
+                label = f"@{html.escape(un)} [<code>{bid}</code>]" if un else f"Bot <code>{bid}</code>"
+                state = "🟢 运行中" if ent.get("running") else "🟡 启动中"
+                lines.append(f"• {label} | ⚙️ 系统托管 | {state}")
+            for row in db_bots:
+                bid = int(row["bot_id"])
+                live = self.relay_manager.get_bot_entry(bid) if self.relay_manager is not None else None
+                un = str((live or {}).get("username") or row.get("bot_username") or "").lstrip("@").strip()
+                label = f"@{html.escape(un)} [<code>{bid}</code>]" if un else f"Bot <code>{bid}</code>"
+                if self.relay_manager is None:
+                    state = "🟢 已绑定"
+                elif live and live.get("running"):
+                    state = "🟢 运行中"
+                else:
+                    state = "🔴 已停止（Token 可能已失效，请重新绑定或解绑）"
+                lines.append(f"• {label} | {state}")
+        else:
+            lines.append("\n<i>你还没有接入任何双向传话机器人。</i>")
+
+        lines.append(
+            "\n<b>共享能力说明：</b>\n"
+            "• 陌生人给双向机器人发消息，先过相同三层拦截（快筛 + 你的放行词 + 你的 AI 通道）；\n"
+            "• 黑白名单与本账号完全打通，你在双向中回复消息或点按钮会同步加白/拉黑；\n"
+            "• 绑好后在双向机器人内发 <code>/setwelcome 文案</code> 可单独定制开场欢迎语。\n\n"
+            "⚠️ <b>加入前必读</b>：如果这个机器人以前用过其他双向平台，<b>务必先去 @BotFather → /mybots → API Token → Revoke current token</b> 重置 Token，再点下方按钮绑定。"
+        )
+        kb: list[list[dict[str, str]]] = []
+        if len(db_bots) < MAX_USER_RELAY_BOTS:
+            kb.append([{"text": "➕ 绑定双向机器人 Token", "callback_data": "relay:add"}])
+        for row in db_bots:
+            bid = int(row["bot_id"])
+            un = str(row.get("bot_username") or "").lstrip("@").strip()
+            btn_name = f"@{_short_label(un, 24)}" if un else str(bid)
+            kb.append([{"text": f"🗑️ 解绑 {btn_name}", "callback_data": f"relay:del:{bid}"}])
+        kb.append(
+            [
+                {"text": "🔄 刷新", "callback_data": "nav:relay"},
+                {"text": "⬅️ 返回控制台", "callback_data": "nav:status"},
+            ]
+        )
+        return "\n".join(lines), {"inline_keyboard": kb}
+
+    def _build_relay_add_prompt(self, *, notice: str = "") -> tuple[str, dict[str, Any]]:
+        notice_block = f"{notice}\n\n" if notice else ""
+        text = (
+            "➕ <b>绑定双向传话机器人 Token</b>\n\n"
+            f"{notice_block}"
+            "⚠️ <b>重要提醒：加入前请先 Revoke Token！</b>\n"
+            "如果这个 Bot 曾绑定过 Livegram / 开源双向等其他平台，不重置会导致旧平台继续抢收消息或 409 冲突。\n\n"
+            "<b>操作步骤：</b>\n"
+            "1. 打开 @BotFather 发送 <code>/mybots</code>，选中你的双向机器人\n"
+            "2. 点 <b>API Token</b> → <b>Revoke current token</b>（新机器人可跳过重置）\n"
+            "3. 直接把新生成的完整 Bot Token 发送到这里（形如 <code>123456789:AAxxxxxx...</code>）\n\n"
+            "🛡️ 收到后系统会<b>立即自动删除</b>你发出的明文 Token 消息并热启动上线；5 分钟内有效，点下方按钮或发送 /cancel 取消。"
+        )
+        markup = {"inline_keyboard": [[{"text": "❌ 取消并返回", "callback_data": "relay:cancel"}]]}
+        return text, markup
+
+    def _build_relay_del_confirm_view(self, uid: int, bot_id: int) -> tuple[str, dict[str, Any]]:
+        rec = self.store.get_user_relay_bot(bot_id)
+        if not rec or int(rec["owner_user_id"]) != uid:
+            return self._build_relay_view(uid, notice="ℹ️ 找不到该双向机器人记录，或已被解绑。")
+        un = str(rec.get("bot_username") or "").lstrip("@").strip()
+        label = f"@{html.escape(un)} [<code>{bot_id}</code>]" if un else f"Bot <code>{bot_id}</code>"
+        text = (
+            "⚠️ <b>确认解绑双向机器人</b>\n\n"
+            f"确定要停用并移除 {label} 吗？\n"
+            "• 停用后该机器人会立即停止转发陌生人消息（你的黑白名单与历史拦截记录不受影响）；\n"
+            "• 如需彻底作废旧密钥，也可顺便去 @BotFather 执行 Revoke current token。"
+        )
+        markup = {
+            "inline_keyboard": [
+                [
+                    {"text": "✅ 确认解绑", "callback_data": f"relay:delok:{bot_id}"},
+                    {"text": "❌ 取消", "callback_data": "nav:relay"},
+                ]
+            ]
+        }
+        return text, markup
+
+    def _process_add_relay_token(
+        self,
+        uid: int,
+        chat_id: int,
+        raw_token: str,
+        *,
+        deleted_msg: bool,
+    ) -> None:
+        from relay import RelayBotConfig, parse_bot_token
+
+        del_note = "🛡️ 已自动删除你刚发出的明文 Token 消息。" if deleted_msg else "⚠️ 未能自动撤回你的明文消息，建议手动删除该气泡。"
+
+        def _retry_prompt(err_html: str) -> None:
+            self._set_wiz_state(uid, {"step": "add_relay_token"})
+            t, mk = self._build_relay_add_prompt(notice=f"{err_html}\n• {del_note}")
+            self._safe_send(chat_id, t, reply_markup=mk, disable_notification=False)
+
+        parsed = parse_bot_token(raw_token)
+        if parsed is None:
+            _retry_prompt("❌ Bot Token 格式无效（应为 <code>数字ID:密钥串</code>，请确认没有多余文字或空格）。")
+            return
+
+        token_bot_id, token = parsed
+        main_bid = int((self.bot_info or {}).get("id") or 0)
+        if main_bid and token_bot_id == main_bid:
+            _retry_prompt("❌ 不能把当前广告拦截主机器人本身当成双向传话机器人绑定，请使用另一个 Bot Token。")
+            return
+
+        if self.relay_manager is not None:
+            live_entry = self.relay_manager.get_bot_entry(token_bot_id)
+            if live_entry is not None:
+                if live_entry.get("source") == "env":
+                    _retry_prompt("⚠️ 该机器人已由服务器静态托管运行，无需也不能在面板重复绑定。")
+                    return
+                if int(live_entry.get("owner_user_id") or 0) != uid:
+                    _retry_prompt("❌ 该机器人已绑定到其他账号，无法重复绑定。")
+                    return
+
+        existing_db = self.store.get_user_relay_bot(token_bot_id)
+        if existing_db and int(existing_db["owner_user_id"]) != uid:
+            _retry_prompt("❌ 该机器人已绑定到其他账号，无法重复绑定。")
+            return
+        if not existing_db and len(self.store.list_user_relay_bots(uid)) >= MAX_USER_RELAY_BOTS:
+            self._clear_wiz_state(uid)
+            t, mk = self._build_relay_view(
+                uid,
+                notice=f"❌ 每位用户最多可自助绑定 {MAX_USER_RELAY_BOTS} 个双向机器人，请先解绑不需要的旧机器人。\n• {del_note}",
+            )
+            self._safe_send(chat_id, t, reply_markup=mk, disable_notification=False)
+            return
+
+        probe_tg = self._relay_client_factory(token)
+        try:
+            me = probe_tg.get_me()
+        except TelegramAPIError as exc:
+            if exc.code in (401, 404):
+                _retry_prompt(
+                    f"❌ Bot Token 无效或已被撤销（HTTP {exc.code}）。请去 @BotFather 执行 <b>Revoke current token</b> 后复制完整新 Token。"
+                )
+            else:
+                _retry_prompt(f"❌ 验证 Bot Token 失败（Telegram API HTTP {exc.code}：<code>{html.escape(exc.description)}</code>）。")
+            return
+        except Exception as exc:
+            _retry_prompt(f"❌ 连接 Telegram API 验证失败（<code>{html.escape(type(exc).__name__)}</code>），请稍后重试。")
+            return
+
+        if not bool(me.get("is_bot")) or int(me.get("id") or 0) != token_bot_id:
+            _retry_prompt("❌ 返回的机器人信息与 Token 不匹配，请确认复制了完整的 Bot Token。")
+            return
+
+        try:
+            probe_tg.delete_webhook()
+        except Exception as exc:
+            LOG.warning("Relay add token deleteWebhook skipped for bot %s: %s", token_bot_id, exc)
+
+        bot_username = str(me.get("username") or "").lstrip("@").strip()
+        self.store.upsert_user_relay_bot(uid, token_bot_id, token, bot_username)
+
+        if self.relay_manager is not None:
+            ok_start, start_err = self.relay_manager.start_bot(
+                RelayBotConfig(token=token, owner_user_id=uid, legacy_kv_fallback=False),
+                source="db",
+                bot_id=token_bot_id,
+                preverified_me=me,
+            )
+            if not ok_start:
+                if not existing_db:
+                    self.store.delete_user_relay_bot(uid, token_bot_id)
+                _retry_prompt(f"❌ 启动双向机器人失败：{html.escape(start_err)}")
+                return
+        elif bot_username:
+            self.register_relay_bot(uid, bot_username)
+
+        self._clear_wiz_state(uid)
+        bot_mention = f"@{html.escape(bot_username)}" if bot_username else f"Bot <code>{token_bot_id}</code>"
+        action_word = "已更新 Token 并重启上线" if existing_db else "已绑定并立即上线"
+        notice = (
+            f"✅ <b>双向传话机器人{action_word}</b>：{bot_mention} [<code>{token_bot_id}</code>]\n"
+            f"• {del_note}\n"
+            f"• 👉 现在直接去 {bot_mention} 发送 <code>/start</code> 或 <code>/status</code> 即可测试（黑白名单、放行词与 AI 配置已与当前账号打通）。"
+        )
+        view_text, view_markup = self._build_relay_view(uid, notice=notice)
+        self._safe_send(chat_id, view_text, reply_markup=view_markup, disable_notification=False)
+
+    def _revoke_user_relay_bots(self, target_id: int) -> int:
+        bot_ids = self.store.delete_all_user_relay_bots(target_id)
+        if self.relay_manager is not None:
+            self.relay_manager.stop_owner_bots(target_id)
+        return len(bot_ids)
+
     def handle_callback_query(self, cb: dict[str, Any]) -> None:
         cb_id = str(cb["id"])
         user = cb.get("from") or {}
@@ -1968,6 +2198,9 @@ class AdBlockService:
             elif raw_id == "keywords":
                 self._clear_wiz_state(uid)
                 text, markup = self._build_keywords_view(uid)
+            elif raw_id == "relay":
+                self._clear_wiz_state(uid)
+                text, markup = self._build_relay_view(uid)
             elif raw_id == "users":
                 if not self.is_admin(uid):
                     self.tg.answer_callback_query(cb_id, "仅管理员可操作", show_alert=True)
@@ -2014,6 +2247,62 @@ class AdBlockService:
                 )
                 self._safe_edit(chat_id, message_id, text, reply_markup=markup)
                 self.tg.answer_callback_query(cb_id, f"已移除：{removed_kw[:16]}")
+                return
+            self.tg.answer_callback_query(cb_id)
+            return
+
+        if action == "relay":
+            if raw_id == "add":
+                if len(self.store.list_user_relay_bots(uid)) >= MAX_USER_RELAY_BOTS:
+                    text, markup = self._build_relay_view(
+                        uid,
+                        notice=f"ℹ️ 每位用户最多自助绑定 {MAX_USER_RELAY_BOTS} 个双向机器人，请先解绑旧的后再添加。",
+                    )
+                    self._safe_edit(chat_id, message_id, text, reply_markup=markup)
+                    self.tg.answer_callback_query(cb_id, f"已达上限 {MAX_USER_RELAY_BOTS} 个", show_alert=True)
+                    return
+                self._set_wiz_state(uid, {"step": "add_relay_token"})
+                text, markup = self._build_relay_add_prompt()
+                self._safe_edit(chat_id, message_id, text, reply_markup=markup)
+                self.tg.answer_callback_query(cb_id, "请先 Revoke 后再发送新 Token")
+                return
+            if raw_id == "cancel":
+                self._clear_wiz_state(uid)
+                text, markup = self._build_relay_view(uid, notice="↩️ 已取消本次输入。")
+                self._safe_edit(chat_id, message_id, text, reply_markup=markup)
+                self.tg.answer_callback_query(cb_id, "已取消")
+                return
+            if raw_id.startswith("del:"):
+                bid_str = raw_id.split(":", 1)[1]
+                if not bid_str.isdigit():
+                    self.tg.answer_callback_query(cb_id, "机器人 ID 无效")
+                    return
+                text, markup = self._build_relay_del_confirm_view(uid, int(bid_str))
+                self._safe_edit(chat_id, message_id, text, reply_markup=markup)
+                self.tg.answer_callback_query(cb_id, "请确认是否解绑")
+                return
+            if raw_id.startswith("delok:"):
+                bid_str = raw_id.split(":", 1)[1]
+                if not bid_str.isdigit():
+                    self.tg.answer_callback_query(cb_id, "机器人 ID 无效")
+                    return
+                bid = int(bid_str)
+                rec = self.store.get_user_relay_bot(bid)
+                if not rec or int(rec["owner_user_id"]) != uid:
+                    text, markup = self._build_relay_view(uid, notice="ℹ️ 找不到该双向机器人记录，或已被解绑。")
+                    self._safe_edit(chat_id, message_id, text, reply_markup=markup)
+                    self.tg.answer_callback_query(cb_id, "记录不存在")
+                    return
+                old_un = str(rec.get("bot_username") or "").lstrip("@").strip()
+                self.store.delete_user_relay_bot(uid, bid)
+                if self.relay_manager is not None:
+                    self.relay_manager.stop_bot(bid)
+                elif old_un:
+                    self.unregister_relay_bot(uid, old_un)
+                label = f"@{html.escape(old_un)} [<code>{bid}</code>]" if old_un else f"Bot <code>{bid}</code>"
+                text, markup = self._build_relay_view(uid, notice=f"🗑️ 已解绑并停用 {label}。")
+                self._safe_edit(chat_id, message_id, text, reply_markup=markup)
+                self.tg.answer_callback_query(cb_id, "已解绑并停用")
                 return
             self.tg.answer_callback_query(cb_id)
             return
@@ -2230,7 +2519,13 @@ class AdBlockService:
                     self._last_removed_users[target_id] = prev
                 label = (prev.get("note") or prev.get("display_name") or str(target_id)) if prev else str(target_id)
                 self.store.remove_allowed_user(target_id)
-                text, markup = self._build_users_view(uid, undo_user=(target_id, label))
+                stopped_relays = self._revoke_user_relay_bots(target_id)
+                extra_notice = (
+                    f"↩️ 已移除 <code>{target_id}</code> 的授权，并同步停用其 {stopped_relays} 个双向机器人。"
+                    if stopped_relays
+                    else ""
+                )
+                text, markup = self._build_users_view(uid, undo_user=(target_id, label), notice=extra_notice)
                 self._safe_edit(chat_id, message_id, text, reply_markup=markup)
                 self.tg.answer_callback_query(cb_id, f"已移除授权：{label[:18]}")
             elif action == "readduser_p":
@@ -2495,6 +2790,9 @@ class AdBlockService:
                         notice = "ℹ️ 这些词已在列表中（或已达 50 个上限），未重复添加。"
                     view_text, markup = self._build_keywords_view(uid, notice=notice)
                     self._safe_send(chat_id, view_text, reply_markup=markup, disable_notification=False)
+                elif step == "add_relay_token":
+                    deleted_msg = self.tg.delete_message(chat_id, msg_id)
+                    self._process_add_relay_token(uid, chat_id, text, deleted_msg=deleted_msg)
                 elif step == "rename_user":
                     if not self.is_admin(uid):
                         self._clear_wiz_state(uid)
@@ -2598,6 +2896,19 @@ class AdBlockService:
         elif cmd == "/apikey":
             view_text, markup = self._build_apikey_view(uid)
             self._safe_send(chat_id, view_text, reply_markup=markup, disable_notification=False)
+        elif cmd == "/relay":
+            view_text, markup = self._build_relay_view(uid)
+            self._safe_send(chat_id, view_text, reply_markup=markup, disable_notification=False)
+        elif cmd == "/addrelay":
+            sp = text.split(maxsplit=1)
+            payload = sp[1].strip() if len(sp) >= 2 else ""
+            if not payload:
+                self._set_wiz_state(uid, {"step": "add_relay_token"})
+                view_text, markup = self._build_relay_add_prompt()
+                self._safe_send(chat_id, view_text, reply_markup=markup, disable_notification=False)
+                return
+            deleted_msg = self.tg.delete_message(chat_id, msg_id)
+            self._process_add_relay_token(uid, chat_id, payload, deleted_msg=deleted_msg)
         elif cmd == "/setkey":
             sp = text.split(maxsplit=1)
             payload = sp[1].strip() if len(sp) >= 2 else ""
@@ -2859,10 +3170,12 @@ class AdBlockService:
                 self._safe_send(chat_id, "不能移除管理员自己。", disable_notification=False)
                 return
             removed = self.store.remove_allowed_user(target_id)
+            stopped_relays = self._revoke_user_relay_bots(target_id)
             if removed:
+                relay_suffix = f"（已同步停用并移除其 {stopped_relays} 个双向机器人）" if stopped_relays else ""
                 self._safe_send(
                     chat_id,
-                    f"↩️ 已取消 <code>{target_id}</code> 的使用授权，其后续私聊消息将不再被处理。",
+                    f"↩️ 已取消 <code>{target_id}</code> 的使用授权，其后续私聊消息将不再被处理{relay_suffix}。",
                     reply_markup={"inline_keyboard": [[{"text": "👥 查看授权列表", "callback_data": "nav:users"}]]},
                     disable_notification=False,
                 )
@@ -3214,12 +3527,14 @@ def run_forever() -> None:
         LOG.info("Stopped cleanly.")
         return
 
-    from relay import RelayBotService, load_relay_configs_from_env, run_relay_loop
+    from relay import RelayBotConfig, RelayManager, load_relay_configs_from_env
+
+    relay_manager = RelayManager(service, client_factory=TelegramClient)
+    service.relay_manager = relay_manager
 
     primary_raw = store.get_kv("primary_owner_id") or ""
     fallback_owner = explicit_owner or (int(primary_raw) if primary_raw.lstrip("-").isdigit() else None)
     relay_configs = load_relay_configs_from_env(os.environ, fallback_owner_id=fallback_owner)
-    relay_threads: list[threading.Thread] = []
     for cfg in relay_configs:
         if cfg.share_admin_key and not service.is_admin(cfg.owner_user_id):
             existing = store.get_allowed_user(cfg.owner_user_id)
@@ -3238,23 +3553,24 @@ def run_forever() -> None:
                 if int(existing.get("daily_llm_limit") or 0) < 0:
                     store.set_allowed_user_limit(cfg.owner_user_id, 0)
 
-        relay_tg = TelegramClient(cfg.token)
-        relay_service = RelayBotService(
-            service,
-            relay_tg,
-            owner_user_id=cfg.owner_user_id,
-            default_welcome=cfg.default_welcome,
-            legacy_kv_fallback=cfg.legacy_kv_fallback,
+        ok_start, start_err = relay_manager.start_bot(cfg, source="env")
+        if not ok_start:
+            LOG.warning("Failed to start env relay bot for owner %s: %s", cfg.owner_user_id, start_err)
+
+    for row in store.list_user_relay_bots():
+        uid_r = int(row["owner_user_id"])
+        bid_r = int(row["bot_id"])
+        if not service.is_owner(uid_r):
+            continue
+        if relay_manager.get_bot_entry(bid_r) is not None:
+            continue
+        ok_start, start_err = relay_manager.start_bot(
+            RelayBotConfig(token=str(row["bot_token"]), owner_user_id=uid_r, legacy_kv_fallback=False),
+            source="db",
+            bot_id=bid_r,
         )
-        relay_thread = threading.Thread(
-            target=run_relay_loop,
-            args=(relay_tg, relay_service),
-            kwargs={"stop_check": lambda: stop},
-            daemon=True,
-            name=f"relay-bot-{cfg.owner_user_id}{cfg.suffix}",
-        )
-        relay_thread.start()
-        relay_threads.append(relay_thread)
+        if not ok_start:
+            LOG.warning("Failed to start user relay bot %s for owner %s: %s", bid_r, uid_r, start_err)
 
     saved_offset = store.get_kv("update_offset")
     offset: int | None = int(saved_offset) if saved_offset else None
@@ -3278,9 +3594,7 @@ def run_forever() -> None:
                 LOG.warning("Polling error: %s", exc)
                 time.sleep(3.0)
 
-    deadline = time.monotonic() + 3.0
-    for relay_thread in relay_threads:
-        relay_thread.join(timeout=max(0.0, deadline - time.monotonic()))
+    relay_manager.stop_all(timeout=3.0)
     store.close()
     LOG.info("Stopped cleanly.")
 
