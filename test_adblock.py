@@ -20,6 +20,7 @@ from detector import (
     validate_base_url,
 )
 from main import AdBlockService, bootstrap_bot
+from relay import DEFAULT_RELAY_WELCOME, RELAY_CONNECTION_ID, RelayBotService
 from tg_api import TelegramAPIError
 
 
@@ -2333,6 +2334,464 @@ class AdBlockTests(unittest.TestCase):
         self.assertFalse(ok_stop)
         self.assertEqual(btg_stop.get_me_calls, 1)
         self.assertEqual(delays_stop, [2.0])
+
+
+class FakeRelayTG(FakeTG):
+    def __init__(self, *, username: str = "my_relay_bot") -> None:
+        super().__init__()
+        self._username = username
+        self.forwarded_messages: list[dict[str, Any]] = []
+        self.copied_messages: list[dict[str, Any]] = []
+        self.reactions: list[tuple[int, int, str]] = []
+        self.download_calls: list[str] = []
+        self.hidden_forward_peers: set[int] = set()
+        self.next_msg_id = 1000
+
+    def _alloc_mid(self) -> int:
+        self.next_msg_id += 1
+        return self.next_msg_id
+
+    def get_me(self) -> dict[str, Any]:
+        return {"id": 900000002, "username": self._username, "is_bot": True}
+
+    def send_message(self, chat_id: int, text: str, **kwargs: Any) -> dict[str, Any]:
+        mid = self._alloc_mid()
+        rec = {"message_id": mid, "chat_id": chat_id, "text": text, **kwargs}
+        self.sent_messages.append(rec)
+        return {"message_id": mid}
+
+    def forward_message(
+        self,
+        chat_id: int,
+        from_chat_id: int,
+        message_id: int,
+        *,
+        disable_notification: bool = False,
+    ) -> dict[str, Any]:
+        mid = self._alloc_mid()
+        if from_chat_id in self.hidden_forward_peers:
+            origin: dict[str, Any] = {"type": "hidden_user", "sender_user_name": "Hidden"}
+        else:
+            origin = {"type": "user", "sender_user": {"id": from_chat_id, "first_name": "Peer"}}
+        res: dict[str, Any] = {
+            "message_id": mid,
+            "chat": {"id": chat_id, "type": "private"},
+            "forward_origin": origin,
+        }
+        if from_chat_id not in self.hidden_forward_peers:
+            res["forward_from"] = {"id": from_chat_id, "first_name": "Peer"}
+        self.forwarded_messages.append(
+            {
+                "message_id": mid,
+                "chat_id": chat_id,
+                "from_chat_id": from_chat_id,
+                "orig_message_id": message_id,
+                "disable_notification": disable_notification,
+            }
+        )
+        return res
+
+    def copy_message(
+        self,
+        chat_id: int,
+        from_chat_id: int,
+        message_id: int,
+        *,
+        reply_markup: dict[str, Any] | None = None,
+        disable_notification: bool = False,
+    ) -> dict[str, Any]:
+        mid = self._alloc_mid()
+        self.copied_messages.append(
+            {
+                "message_id": mid,
+                "chat_id": chat_id,
+                "from_chat_id": from_chat_id,
+                "orig_message_id": message_id,
+                "reply_markup": reply_markup,
+                "disable_notification": disable_notification,
+            }
+        )
+        return {"message_id": mid}
+
+    def set_message_reaction(self, chat_id: int, message_id: int, emoji: str = "👍") -> bool:
+        self.reactions.append((chat_id, message_id, emoji))
+        return True
+
+    def download_file_bytes(self, file_id: str, max_bytes: int = 1_200_000) -> bytes | None:
+        self.download_calls.append(file_id)
+        return b"relay-fake-jpeg"
+
+
+class RelayBotTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.store = Store(Path(self.tmp.name) / "test.sqlite")
+        self.tg = FakeTG()
+        self.relay_tg = FakeRelayTG()
+        self.clf = FakeClassifier()
+        self.svc = AdBlockService(
+            self.store,
+            self.tg,  # type: ignore[arg-type]
+            self.clf,  # type: ignore[arg-type]
+            explicit_owner_id=10001,
+        )
+        self.svc.handle_business_connection(
+            {
+                "id": "bc_1",
+                "user": {"id": 10001, "first_name": "Cat"},
+                "user_chat_id": 10001,
+                "is_enabled": True,
+                "rights": {"can_read_messages": True, "can_delete_all_messages": True},
+            }
+        )
+        self.relay = RelayBotService(self.svc, self.relay_tg, owner_user_id=10001)
+        self.relay.bot_info = self.relay_tg.get_me()
+        self.tg.sent_messages.clear()
+
+    def tearDown(self) -> None:
+        self.store.close()
+        self.tmp.cleanup()
+
+    def test_stranger_start_welcome_and_owner_setwelcome(self) -> None:
+        # 1. Stranger /start sends default welcome and is NOT forwarded to owner
+        self.relay.handle_message(
+            {
+                "message_id": 10,
+                "chat": {"id": 20001, "type": "private"},
+                "from": {"id": 20001, "first_name": "Visitor"},
+                "text": "/start",
+            }
+        )
+        self.assertEqual(self.relay_tg.forwarded_messages, [])
+        self.assertEqual(self.clf.calls, 0)
+        self.assertEqual(len(self.relay_tg.sent_messages), 1)
+        self.assertEqual(self.relay_tg.sent_messages[0]["chat_id"], 20001)
+        self.assertEqual(self.relay_tg.sent_messages[0]["text"], DEFAULT_RELAY_WELCOME)
+
+        # 2. Owner sets custom welcome via /setwelcome, then stranger sees updated welcome
+        self.relay.handle_message(
+            {
+                "message_id": 11,
+                "chat": {"id": 10001, "type": "private"},
+                "from": {"id": 10001, "first_name": "Cat"},
+                "text": "/setwelcome 欢迎留言，看到会回~",
+            }
+        )
+        self.assertIn("欢迎留言，看到会回~", self.relay_tg.sent_messages[-1]["text"])
+        self.relay.handle_message(
+            {
+                "message_id": 12,
+                "chat": {"id": 20002, "type": "private"},
+                "from": {"id": 20002, "first_name": "Visitor2"},
+                "text": "/start",
+            }
+        )
+        self.assertEqual(self.relay_tg.sent_messages[-1]["chat_id"], 20002)
+        self.assertEqual(self.relay_tg.sent_messages[-1]["text"], "欢迎留言，看到会回~")
+
+        # 3. Owner resets welcome with /setwelcome -
+        self.relay.handle_message(
+            {
+                "message_id": 13,
+                "chat": {"id": 10001, "type": "private"},
+                "from": {"id": 10001, "first_name": "Cat"},
+                "text": "/setwelcome -",
+            }
+        )
+        self.relay.handle_message(
+            {
+                "message_id": 14,
+                "chat": {"id": 20003, "type": "private"},
+                "from": {"id": 20003, "first_name": "Visitor3"},
+                "text": "/start",
+            }
+        )
+        self.assertEqual(self.relay_tg.sent_messages[-1]["text"], DEFAULT_RELAY_WELCOME)
+
+    def test_pre_forward_spam_interception_and_shared_recycle_isolation(self) -> None:
+        self.clf.verdict = Verdict("spam", 0.95, "promo_ad", "推销引流广告", used_llm=True)
+        self.relay.handle_message(
+            {
+                "message_id": 301,
+                "chat": {"id": 30001, "type": "private"},
+                "from": {"id": 30001, "first_name": "Spammer"},
+                "text": "低价接会员搭建节点，加我 @spam_channel",
+            }
+        )
+        # Never forwarded to owner!
+        self.assertEqual(self.relay_tg.forwarded_messages, [])
+        # Shared DB auto-banned peer and logged recycle entry with connection_id="relay"
+        peer = self.store.get_peer(10001, 30001)
+        self.assertEqual(peer["status"], "blocked")
+        # Business pending_msg_ids must NOT be polluted by Relay message IDs!
+        self.assertEqual(peer["pending_msg_ids"], [])
+        entries = self.store.list_recent_recycle(10001)
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]["connection_id"], RELAY_CONNECTION_ID)
+        self.assertEqual(entries[0]["deleted"], 1)
+        self.assertEqual(entries[0]["deleted_msg_ids"], [301])
+
+        # Recycle card sent in Relay Bot with rly_allow button
+        self.assertEqual(len(self.relay_tg.sent_messages), 1)
+        card = self.relay_tg.sent_messages[0]
+        self.assertEqual(card["chat_id"], 10001)
+        self.assertIn("双向传话已拦截广告并自动拉黑", card["text"])
+        cb_data = [b["callback_data"] for row in card["reply_markup"]["inline_keyboard"] for b in row]
+        self.assertIn(f"rly_allow:{entries[0]['id']}", cb_data)
+
+    def test_cross_bot_shared_blacklist_and_whitelist_on_reply(self) -> None:
+        # Part A: Peer 40001 blacklisted in Business -> 0-Token dropped in Relay
+        self.store.set_peer_status(10001, 40001, "blocked", "auto_spam_ban")
+        self.relay.handle_message(
+            {
+                "message_id": 401,
+                "chat": {"id": 40001, "type": "private"},
+                "from": {"id": 40001, "first_name": "BannedUser"},
+                "text": "为什么拉黑我，加 https://evil.example",
+            }
+        )
+        self.assertEqual(self.clf.calls, 0)
+        self.assertEqual(self.relay_tg.forwarded_messages, [])
+        self.assertEqual(self.relay_tg.sent_messages, [])
+
+        # Part B: Peer 40002 sends normal msg via Relay -> owner replies -> whitelisted in BOTH bots!
+        self.clf.verdict = Verdict("ham", 0.10, "normal", "正常咨询", used_llm=True)
+        self.relay.handle_message(
+            {
+                "message_id": 410,
+                "chat": {"id": 40002, "type": "private"},
+                "from": {"id": 40002, "first_name": "Friend"},
+                "text": "你好，请问还有车位吗？",
+            }
+        )
+        self.assertEqual(len(self.relay_tg.forwarded_messages), 1)
+        fwd_mid = self.relay_tg.forwarded_messages[0]["message_id"]
+
+        # Owner replies to forwarded message
+        self.relay.handle_message(
+            {
+                "message_id": 411,
+                "chat": {"id": 10001, "type": "private"},
+                "from": {"id": 10001, "first_name": "Cat"},
+                "reply_to_message": {"message_id": fwd_mid},
+                "text": "有的，直接私聊发我就好",
+            }
+        )
+        self.assertEqual(len(self.relay_tg.copied_messages), 1)
+        self.assertEqual(self.relay_tg.copied_messages[0]["chat_id"], 40002)
+        self.assertEqual(self.relay_tg.copied_messages[0]["orig_message_id"], 411)
+        self.assertEqual(self.relay_tg.reactions, [(10001, 411, "👍")])
+        self.assertEqual(self.store.get_peer(10001, 40002)["status"], "trusted")
+
+        # Subsequent ad-looking messages from 40002 pass with 0 LLM calls in BOTH Relay & Business
+        calls_before = self.clf.calls
+        self.relay.handle_message(
+            {
+                "message_id": 412,
+                "chat": {"id": 40002, "type": "private"},
+                "from": {"id": 40002, "first_name": "Friend"},
+                "text": "发个链接 https://example.com",
+            }
+        )
+        self.svc.handle_business_message(
+            {
+                "business_connection_id": "bc_1",
+                "message_id": 9001,
+                "chat": {"id": 40002, "type": "private"},
+                "from": {"id": 40002, "first_name": "Friend"},
+                "text": "我来直接私聊你了 https://example.com",
+            }
+        )
+        self.assertEqual(self.clf.calls, calls_before)
+        self.assertEqual(len(self.relay_tg.forwarded_messages), 2)
+        self.assertEqual(self.tg.deleted_batches, [])
+
+    def test_false_positive_rly_allow_forwards_and_maps_for_reply(self) -> None:
+        self.clf.verdict = Verdict("spam", 0.91, "promo_ad", "误判推广", used_llm=True)
+        self.relay.handle_message(
+            {
+                "message_id": 501,
+                "chat": {"id": 50001, "type": "private"},
+                "from": {"id": 50001, "first_name": "Alice"},
+                "text": "我想咨询一下合作事宜",
+            }
+        )
+        self.assertEqual(self.relay_tg.forwarded_messages, [])
+        eid = self.store.list_recent_recycle(10001)[0]["id"]
+        card_mid = self.relay_tg.sent_messages[-1]["message_id"]
+
+        self.relay.handle_callback_query(
+            {
+                "id": "cb_rly_allow",
+                "from": {"id": 10001},
+                "data": f"rly_allow:{eid}",
+                "message": {"chat": {"id": 10001}, "message_id": card_mid},
+            }
+        )
+        self.assertEqual(self.store.get_peer(10001, 50001)["status"], "trusted")
+        self.assertEqual(len(self.relay_tg.forwarded_messages), 1)
+        resent_mid = self.relay_tg.forwarded_messages[0]["message_id"]
+
+        # Owner can immediately reply to the re-forwarded message!
+        self.relay.handle_message(
+            {
+                "message_id": 502,
+                "chat": {"id": 10001, "type": "private"},
+                "from": {"id": 10001, "first_name": "Cat"},
+                "reply_to_message": {"message_id": resent_mid},
+                "text": "不好意思刚刚误拦了，请讲",
+            }
+        )
+        self.assertEqual(len(self.relay_tg.copied_messages), 1)
+        self.assertEqual(self.relay_tg.copied_messages[0]["chat_id"], 50001)
+
+    def test_suspicious_forward_ban_cmd_and_quick_button(self) -> None:
+        self.clf.verdict = Verdict("suspicious", 0.68, "pig_butchering_bait", "可疑搭讪", used_llm=True)
+        self.relay.handle_message(
+            {
+                "message_id": 601,
+                "chat": {"id": 60001, "type": "private"},
+                "from": {"id": 60001, "first_name": "Suspect"},
+                "text": "在吗，交个朋友聊聊副业",
+            }
+        )
+        # Suspicious message IS forwarded + warning card sent
+        self.assertEqual(len(self.relay_tg.forwarded_messages), 1)
+        fwd_mid = self.relay_tg.forwarded_messages[0]["message_id"]
+        warn_card = self.relay_tg.sent_messages[-1]
+        self.assertIn("疑似骚扰提醒", warn_card["text"])
+
+        # Owner replies /ban to the forwarded message -> blocks in shared DB
+        self.relay.handle_message(
+            {
+                "message_id": 602,
+                "chat": {"id": 10001, "type": "private"},
+                "from": {"id": 10001, "first_name": "Cat"},
+                "reply_to_message": {"message_id": fwd_mid},
+                "text": "/ban",
+            }
+        )
+        self.assertEqual(self.store.get_peer(10001, 60001)["status"], "blocked")
+
+        # Another peer 60002 gets quick header card -> rly_banp button works
+        self.clf.verdict = Verdict("ham", 0.1, "normal", "正常", used_llm=True)
+        self.relay.handle_message(
+            {
+                "message_id": 610,
+                "chat": {"id": 60002, "type": "private"},
+                "from": {"id": 60002, "first_name": "Other"},
+                "text": "咨询问题",
+            }
+        )
+        header_card = self.relay_tg.sent_messages[-1]
+        self.relay.handle_callback_query(
+            {
+                "id": "cb_banp",
+                "from": {"id": 10001},
+                "data": "rly_banp:60002",
+                "message": {"chat": {"id": 10001}, "message_id": header_card["message_id"]},
+            }
+        )
+        self.assertEqual(self.store.get_peer(10001, 60002)["status"], "blocked")
+
+    def test_hidden_forward_sender_header_card_and_reply_routing(self) -> None:
+        self.store.set_peer_status(10001, 70001, "trusted", "manual_allow")
+        self.relay_tg.hidden_forward_peers.add(70001)
+
+        # Send 2 consecutive messages from hidden-forward user -> header card sent EVERY time
+        for mid in (701, 702):
+            self.relay.handle_message(
+                {
+                    "message_id": mid,
+                    "chat": {"id": 70001, "type": "private"},
+                    "from": {"id": 70001, "first_name": "PrivateForward"},
+                    "text": f"msg {mid}",
+                }
+            )
+        self.assertEqual(len(self.relay_tg.forwarded_messages), 2)
+        self.assertEqual(len(self.relay_tg.sent_messages), 2)
+        header_mid = self.relay_tg.sent_messages[-1]["message_id"]
+        fwd_mid = self.relay_tg.forwarded_messages[0]["message_id"]
+        self.assertIn("开启了转发隐私", self.relay_tg.sent_messages[-1]["text"])
+
+        # Replying to either forwarded msg or header card reaches 70001
+        for owner_mid, target_reply in ((711, fwd_mid), (712, header_mid)):
+            self.relay.handle_message(
+                {
+                    "message_id": owner_mid,
+                    "chat": {"id": 10001, "type": "private"},
+                    "from": {"id": 10001, "first_name": "Cat"},
+                    "reply_to_message": {"message_id": target_reply},
+                    "text": "收到",
+                }
+            )
+        self.assertEqual([c["chat_id"] for c in self.relay_tg.copied_messages], [70001, 70001])
+
+    def test_relay_photo_downloads_via_relay_tg_not_business_tg(self) -> None:
+        biz_downloads: list[str] = []
+
+        def _forbidden_biz_download(file_id: str, max_bytes: int = 1_200_000) -> bytes | None:
+            biz_downloads.append(file_id)
+            raise AssertionError("Business tg.download_file_bytes must not be called for relay photo")
+
+        self.tg.download_file_bytes = _forbidden_biz_download  # type: ignore[method-assign]
+        self.clf.verdict = Verdict("ham", 0.2, "normal", "正常截图", used_llm=True)
+        self.relay.handle_message(
+            {
+                "message_id": 801,
+                "chat": {"id": 80001, "type": "private"},
+                "from": {"id": 80001, "first_name": "PhotoSender"},
+                "photo": [
+                    {"file_id": "relay_photo_small", "file_size": 1000},
+                    {"file_id": "relay_photo_large", "file_size": 25000},
+                ],
+                "caption": "看看这个报错截图",
+            }
+        )
+        self.assertEqual(biz_downloads, [])
+        self.assertEqual(self.relay_tg.download_calls, ["relay_photo_large"])
+        self.assertEqual(len(self.relay_tg.forwarded_messages), 1)
+
+    def test_recent_view_and_callbacks_guard_relay_entries(self) -> None:
+        eid = self.store.add_recycle_entry(
+            owner_user_id=10001,
+            connection_id=RELAY_CONNECTION_ID,
+            peer_id=90001,
+            peer_name="RelaySuspect",
+            peer_username=None,
+            peer_bio="",
+            verdict="suspicious",
+            category="promo_ad",
+            confidence=0.65,
+            reason="可疑引流",
+            deleted=False,
+            deleted_msg_ids=[901],
+            content_summary="加我看看",
+        )
+        text, markup = self.svc._build_recent_view(10001)
+        self.assertIn("🧐双向提醒", text)
+        all_cbs = [b["callback_data"] for row in markup["inline_keyboard"] for b in row]
+        self.assertNotIn(f"rdel:{eid}", all_cbs)
+
+        # del / rdel / delban callbacks on relay entry must NOT call deleteBusinessMessages
+        self.svc.handle_callback_query(
+            {
+                "id": "cb_rdel",
+                "from": {"id": 10001},
+                "data": f"rdel:{eid}",
+                "message": {"chat": {"id": 10001}, "message_id": 10},
+            }
+        )
+        self.svc.handle_callback_query(
+            {
+                "id": "cb_delban",
+                "from": {"id": 10001},
+                "data": f"delban:{eid}",
+                "message": {"chat": {"id": 10001}, "message_id": 11},
+            }
+        )
+        self.assertEqual(self.tg.deleted_batches, [])
+        self.assertEqual(self.store.get_peer(10001, 90001)["status"], "blocked")
 
 
 if __name__ == "__main__":

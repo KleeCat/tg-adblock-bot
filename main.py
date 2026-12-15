@@ -159,6 +159,7 @@ class AdBlockService:
         self._classifier_factory: Callable[..., Any] = classifier_factory or OpenAIClassifier
         self._resolve_base_url_dns = resolve_base_url_dns
         self.bot_info: dict[str, Any] = {}
+        self.relay_bot_username: str | None = None
         self._state_lock = threading.Lock()
         self._last_removed_users: dict[int, dict[str, Any]] = {}
         self._wiz_state: dict[int, dict[str, Any]] = {}
@@ -975,10 +976,16 @@ class AdBlockService:
         admin_lines = ""
         if self.is_admin(uid):
             admin_lines = "\n• /users — 管理授权用户（<code>/adduser</code> ID 备注、<code>/deluser</code> ID）"
+        relay_line = (
+            f"• 双向传话筒：✅ 已启用（@{html.escape(self.relay_bot_username)}，共享黑白名单与 AI 配置）\n"
+            if self.relay_bot_username
+            else ""
+        )
         text = (
             "🛡️ <b>私聊广告拦截控制台</b>\n\n"
             f"• Secretary 模式：{'✅ 已开启' if biz_ok else '❌ 未开启'}\n"
             f"• 聊天自动化状态：{conn_desc}\n"
+            f"{relay_line}"
             f"• AI 识别通道：{engine_desc}\n"
             f"• 今日 AI 精判：<b>{quota_desc}</b>\n"
             f"• 广告自动屏蔽：{auto_ban_desc}\n"
@@ -1824,7 +1831,8 @@ class AdBlockService:
                     state_tag = " | ✅白名单"
                 elif peer_state == "blocked":
                     state_tag = " | 🚫黑名单"
-                mark = "🗑️已删" if r["deleted"] else "🧐提醒"
+                is_relay = str(r.get("connection_id") or "") == "relay"
+                mark = ("🛡️双向已拦" if r["deleted"] else "🧐双向提醒") if is_relay else ("🗑️已删" if r["deleted"] else "🧐提醒")
                 snippet = r["content_summary"].replace("\n", " ")[:70]
                 link = self._format_peer_link(pid, r.get("peer_name"), r.get("peer_username"))
                 lines.append(
@@ -1834,7 +1842,7 @@ class AdBlockService:
                 )
                 if idx < 5:
                     row_btns: list[dict[str, str]] = []
-                    if not r["deleted"]:
+                    if not r["deleted"] and not is_relay:
                         row_btns.append({"text": f"#{eid} 🗑️补删", "callback_data": f"rdel:{eid}"})
                     if peer_state != "trusted":
                         row_btns.append({"text": f"#{eid} ✅加白", "callback_data": f"rallow:{eid}"})
@@ -2312,13 +2320,16 @@ class AdBlockService:
                 self.store.set_peer_status(owner_id, peer_id, "blocked", "manual_ban")
                 toast = "已加入黑名单"
             else:
-                peer = self.store.get_peer(owner_id, peer_id)
-                ids_to_del = sorted(set(entry["deleted_msg_ids"]) | set(peer["pending_msg_ids"]))
-                ok = self._try_read_and_delete(cid, peer_id, ids_to_del)
-                if ok:
-                    self.store.mark_recycle_deleted(entry_id, ids_to_del)
-                    self.store.clear_pending_msg_ids(owner_id, peer_id)
-                toast = "已补删消息" if ok else "删除未生效"
+                if cid == "relay":
+                    toast = "双向消息无需补删"
+                else:
+                    peer = self.store.get_peer(owner_id, peer_id)
+                    ids_to_del = sorted(set(entry["deleted_msg_ids"]) | set(peer["pending_msg_ids"]))
+                    ok = self._try_read_and_delete(cid, peer_id, ids_to_del)
+                    if ok:
+                        self.store.mark_recycle_deleted(entry_id, ids_to_del)
+                        self.store.clear_pending_msg_ids(owner_id, peer_id)
+                    toast = "已补删消息" if ok else "删除未生效"
             text, markup = self._build_recent_view(uid)
             self._safe_edit(chat_id, message_id, text, reply_markup=markup)
             self.tg.answer_callback_query(cb_id, toast)
@@ -2351,35 +2362,60 @@ class AdBlockService:
             }
             self.tg.answer_callback_query(cb_id, "已永久拉黑")
         elif action in ("del", "delban"):
-            peer = self.store.get_peer(owner_id, peer_id)
-            ids_to_del = sorted(set(entry["deleted_msg_ids"]) | set(peer["pending_msg_ids"]))
-            ok = self._try_read_and_delete(cid, peer_id, ids_to_del)
-            if ok:
-                self.store.mark_recycle_deleted(entry_id, ids_to_del)
-                self.store.clear_pending_msg_ids(owner_id, peer_id)
-            if action == "delban":
-                self.store.set_peer_status(owner_id, peer_id, "blocked", "manual_ban")
-                note = f"🚫 已删除消息（{'成功' if ok else '未生效'}）并永久拉黑 {peer_link}。"
-                follow_markup = {
-                    "inline_keyboard": [
-                        [
-                            {"text": "↩️ 撤销拉黑", "callback_data": f"reset_e:{entry_id}"},
-                            {"text": "📋 查看黑名单", "callback_data": "nav:blacklist"},
+            if cid == "relay":
+                if action == "delban":
+                    self.store.set_peer_status(owner_id, peer_id, "blocked", "manual_ban")
+                    note = f"🚫 已永久拉黑 {peer_link}（双向传话无需删原消息）。"
+                    follow_markup = {
+                        "inline_keyboard": [
+                            [
+                                {"text": "↩️ 撤销拉黑", "callback_data": f"reset_e:{entry_id}"},
+                                {"text": "📋 查看黑名单", "callback_data": "nav:blacklist"},
+                            ]
                         ]
-                    ]
-                }
-                self.tg.answer_callback_query(cb_id, "已删除并拉黑")
+                    }
+                    self.tg.answer_callback_query(cb_id, "已拉黑")
+                else:
+                    note = "ℹ️ 双向传话消息无需执行删除操作。"
+                    follow_markup = {
+                        "inline_keyboard": [
+                            [
+                                {"text": "✅ 误拦加白", "callback_data": f"allow:{entry_id}"},
+                                {"text": "🚫 永久拉黑此ID", "callback_data": f"ban:{entry_id}"},
+                            ]
+                        ]
+                    }
+                    self.tg.answer_callback_query(cb_id, "双向消息无需删除")
             else:
-                note = f"🗑️ 已执行删除（{'成功' if ok else '未生效'}）。"
-                follow_markup = {
-                    "inline_keyboard": [
-                        [
-                            {"text": "✅ 误拦加白", "callback_data": f"allow:{entry_id}"},
-                            {"text": "🚫 永久拉黑此ID", "callback_data": f"ban:{entry_id}"},
+                peer = self.store.get_peer(owner_id, peer_id)
+                ids_to_del = sorted(set(entry["deleted_msg_ids"]) | set(peer["pending_msg_ids"]))
+                ok = self._try_read_and_delete(cid, peer_id, ids_to_del)
+                if ok:
+                    self.store.mark_recycle_deleted(entry_id, ids_to_del)
+                    self.store.clear_pending_msg_ids(owner_id, peer_id)
+                if action == "delban":
+                    self.store.set_peer_status(owner_id, peer_id, "blocked", "manual_ban")
+                    note = f"🚫 已删除消息（{'成功' if ok else '未生效'}）并永久拉黑 {peer_link}。"
+                    follow_markup = {
+                        "inline_keyboard": [
+                            [
+                                {"text": "↩️ 撤销拉黑", "callback_data": f"reset_e:{entry_id}"},
+                                {"text": "📋 查看黑名单", "callback_data": "nav:blacklist"},
+                            ]
                         ]
-                    ]
-                }
-                self.tg.answer_callback_query(cb_id, "已删除消息")
+                    }
+                    self.tg.answer_callback_query(cb_id, "已删除并拉黑")
+                else:
+                    note = f"🗑️ 已执行删除（{'成功' if ok else '未生效'}）。"
+                    follow_markup = {
+                        "inline_keyboard": [
+                            [
+                                {"text": "✅ 误拦加白", "callback_data": f"allow:{entry_id}"},
+                                {"text": "🚫 永久拉黑此ID", "callback_data": f"ban:{entry_id}"},
+                            ]
+                        ]
+                    }
+                    self.tg.answer_callback_query(cb_id, "已删除消息")
         elif action == "reset_e":
             self.store.set_peer_status(owner_id, peer_id, "unknown", "btn_reset")
             note = f"↩️ 已将 {peer_link} 恢复为默认审查状态。"
@@ -3160,6 +3196,42 @@ def run_forever() -> None:
         LOG.info("Stopped cleanly.")
         return
 
+    relay_thread: threading.Thread | None = None
+    relay_token = os.environ.get("RELAY_BOT_TOKEN", "").strip()
+    if relay_token:
+        relay_owner_raw = os.environ.get("RELAY_OWNER_USER_ID", "").strip()
+        relay_welcome = os.environ.get("RELAY_WELCOME_TEXT", "").strip()
+        primary_raw = store.get_kv("primary_owner_id") or ""
+        if relay_owner_raw.lstrip("-").isdigit():
+            relay_owner_id: int | None = int(relay_owner_raw)
+        elif explicit_owner:
+            relay_owner_id = explicit_owner
+        elif primary_raw.lstrip("-").isdigit():
+            relay_owner_id = int(primary_raw)
+        else:
+            relay_owner_id = None
+
+        if relay_owner_id is None:
+            LOG.warning("RELAY_BOT_TOKEN is set, but no owner user ID found; relay bot not started")
+        else:
+            from relay import DEFAULT_RELAY_WELCOME, RelayBotService, run_relay_loop
+
+            relay_tg = TelegramClient(relay_token)
+            relay_service = RelayBotService(
+                service,
+                relay_tg,
+                owner_user_id=relay_owner_id,
+                default_welcome=relay_welcome or DEFAULT_RELAY_WELCOME,
+            )
+            relay_thread = threading.Thread(
+                target=run_relay_loop,
+                args=(relay_tg, relay_service),
+                kwargs={"stop_check": lambda: stop},
+                daemon=True,
+                name="relay-bot",
+            )
+            relay_thread.start()
+
     saved_offset = store.get_kv("update_offset")
     offset: int | None = int(saved_offset) if saved_offset else None
 
@@ -3182,6 +3254,8 @@ def run_forever() -> None:
                 LOG.warning("Polling error: %s", exc)
                 time.sleep(3.0)
 
+    if relay_thread is not None:
+        relay_thread.join(timeout=3.0)
     store.close()
     LOG.info("Stopped cleanly.")
 

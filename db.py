@@ -114,6 +114,15 @@ class Store:
                     reasoning_effort TEXT NOT NULL DEFAULT '',
                     updated_at INTEGER NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS relay_messages (
+                    owner_msg_id INTEGER PRIMARY KEY,
+                    peer_id INTEGER NOT NULL,
+                    peer_msg_id INTEGER NOT NULL,
+                    created_at INTEGER NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_relay_messages_created_at
+                    ON relay_messages(created_at);
                 """
             )
             cols = {
@@ -264,13 +273,14 @@ class Store:
         max_window: int = 8,
         *,
         increment_count: bool = True,
+        track_msg_id: bool = True,
     ) -> dict[str, Any]:
         now = int(time.time())
         with self._lock, self._conn:
             peer = self.get_peer(owner_user_id, peer_id)
             cnt = int(peer["incoming_count"]) + (1 if increment_count else 0)
             msg_ids: list[int] = list(peer["pending_msg_ids"])
-            if message_id not in msg_ids:
+            if track_msg_id and message_id not in msg_ids:
                 msg_ids.append(message_id)
             msg_ids = msg_ids[-max_window:]
             ctx: list[str] = list(peer["recent_context"])
@@ -654,3 +664,53 @@ class Store:
                 (owner_user_id, day_key),
             ).fetchone()
             return int(row["calls"]) if row else 1
+
+    def save_relay_mapping(
+        self,
+        owner_msg_id: int,
+        peer_id: int,
+        peer_msg_id: int,
+        *,
+        max_rows: int = 20000,
+    ) -> None:
+        now = int(time.time())
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO relay_messages(owner_msg_id, peer_id, peer_msg_id, created_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(owner_msg_id) DO UPDATE SET
+                    peer_id=excluded.peer_id,
+                    peer_msg_id=excluded.peer_msg_id,
+                    created_at=excluded.created_at
+                """,
+                (owner_msg_id, peer_id, peer_msg_id, now),
+            )
+            row = self._conn.execute("SELECT COUNT(*) AS cnt FROM relay_messages").fetchone()
+            if row and int(row["cnt"]) > max_rows:
+                self._conn.execute(
+                    """
+                    DELETE FROM relay_messages
+                    WHERE owner_msg_id NOT IN (
+                        SELECT owner_msg_id FROM relay_messages
+                        ORDER BY created_at DESC, owner_msg_id DESC
+                        LIMIT ?
+                    )
+                    """,
+                    (max_rows,),
+                )
+
+    def get_relay_mapping(self, owner_msg_id: int) -> dict[str, int] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT owner_msg_id, peer_id, peer_msg_id, created_at FROM relay_messages WHERE owner_msg_id=?",
+                (owner_msg_id,),
+            ).fetchone()
+            if not row:
+                return None
+            return {
+                "owner_msg_id": int(row["owner_msg_id"]),
+                "peer_id": int(row["peer_id"]),
+                "peer_msg_id": int(row["peer_msg_id"]),
+                "created_at": int(row["created_at"]),
+            }

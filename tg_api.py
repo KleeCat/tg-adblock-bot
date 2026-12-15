@@ -85,16 +85,26 @@ class TelegramClient:
         except TelegramAPIError:
             return False
 
-    def get_updates(self, offset: int | None, timeout: int = 25) -> list[dict[str, Any]]:
+    def get_updates(
+        self,
+        offset: int | None,
+        timeout: int = 25,
+        *,
+        allowed_updates: list[str] | None = None,
+    ) -> list[dict[str, Any]]:
         payload: dict[str, Any] = {
             "timeout": timeout,
-            "allowed_updates": [
-                "message",
-                "callback_query",
-                "business_connection",
-                "business_message",
-                "edited_business_message",
-            ],
+            "allowed_updates": (
+                list(allowed_updates)
+                if allowed_updates is not None
+                else [
+                    "message",
+                    "callback_query",
+                    "business_connection",
+                    "business_message",
+                    "edited_business_message",
+                ]
+            ),
         }
         if offset is not None:
             payload["offset"] = offset
@@ -153,6 +163,60 @@ class TelegramClient:
         if reply_markup is not None:
             payload["reply_markup"] = reply_markup
         return self.call("sendMessage", payload, timeout=12.0)
+
+    def forward_message(
+        self,
+        chat_id: int,
+        from_chat_id: int,
+        message_id: int,
+        *,
+        disable_notification: bool = False,
+    ) -> dict[str, Any]:
+        return self.call(
+            "forwardMessage",
+            {
+                "chat_id": chat_id,
+                "from_chat_id": from_chat_id,
+                "message_id": message_id,
+                "disable_notification": disable_notification,
+            },
+            timeout=12.0,
+        )
+
+    def copy_message(
+        self,
+        chat_id: int,
+        from_chat_id: int,
+        message_id: int,
+        *,
+        reply_markup: dict[str, Any] | None = None,
+        disable_notification: bool = False,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "chat_id": chat_id,
+            "from_chat_id": from_chat_id,
+            "message_id": message_id,
+            "disable_notification": disable_notification,
+        }
+        if reply_markup is not None:
+            payload["reply_markup"] = reply_markup
+        return self.call("copyMessage", payload, timeout=12.0)
+
+    def set_message_reaction(self, chat_id: int, message_id: int, emoji: str = "👍") -> bool:
+        try:
+            return bool(
+                self.call(
+                    "setMessageReaction",
+                    {
+                        "chat_id": chat_id,
+                        "message_id": message_id,
+                        "reaction": [{"type": "emoji", "emoji": emoji}],
+                    },
+                    timeout=10.0,
+                )
+            )
+        except TelegramAPIError:
+            return False
 
     def edit_message_text(
         self,

@@ -1,0 +1,1026 @@
+"""Integrated two-way private-chat relay bot sharing adblock pipeline & lists."""
+from __future__ import annotations
+
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+import html
+import logging
+import re
+import threading
+import time
+from typing import TYPE_CHECKING, Any
+import urllib.error
+
+from detector import (
+    LLMResponseParseError,
+    Verdict,
+    apply_post_llm_guardrails,
+    build_snippet,
+    extract_signals,
+    fast_rule_check,
+    mask_api_key,
+)
+from tg_api import TelegramAPIError
+
+if TYPE_CHECKING:
+    from main import AdBlockService
+
+LOG = logging.getLogger("tg-adblock")
+
+DEFAULT_RELAY_WELCOME = "你好！请直接发送你想说的话，我会帮你转达。"
+RELAY_CONNECTION_ID = "relay"
+_BURST_HEADER_INTERVAL_SEC = 600.0
+_MAX_TRACKED_COLD_PEERS = 500
+_MAX_SEEN_IDS_PER_PEER = 20
+
+RELAY_OWNER_COMMANDS: list[dict[str, str]] = [
+    {"command": "status", "description": "查看双向传话与广告拦截状态"},
+    {"command": "setwelcome", "description": "查看或修改陌生人 /start 欢迎语"},
+    {"command": "ban", "description": "拉黑当前回复对象或指定用户 ID"},
+    {"command": "allow", "description": "将当前回复对象或指定用户 ID 加入白名单"},
+]
+
+_TG_USER_LINK_RE = re.compile(r'<a href="tg://user\?id=-?\d+">(.*?)</a>')
+
+
+def _strip_tg_links(text: str) -> str:
+    return _TG_USER_LINK_RE.sub(r"\1", text)
+
+
+class RelayBotService:
+    """Private-chat two-way relay bot backed by shared AdBlockService & Store."""
+
+    def __init__(
+        self,
+        adblock: AdBlockService,
+        relay_tg: Any,
+        *,
+        owner_user_id: int,
+        default_welcome: str = DEFAULT_RELAY_WELCOME,
+    ) -> None:
+        self.adblock = adblock
+        self.relay_tg = relay_tg
+        self.owner_user_id = int(owner_user_id)
+        self.default_welcome = (default_welcome or DEFAULT_RELAY_WELCOME).strip() or DEFAULT_RELAY_WELCOME
+        self.bot_info: dict[str, Any] = {}
+        self._lock = threading.Lock()
+        self._last_relayed_peer_id: int | None = None
+        self._last_relayed_at: float = 0.0
+        self._seen_cold_msg_ids: dict[int, list[int]] = {}
+
+    def _get_welcome_text(self) -> str:
+        saved = self.adblock.store.get_kv("relay_welcome")
+        if saved is not None and saved.strip():
+            return saved.strip()
+        return self.default_welcome
+
+    def _get_peer_profile(
+        self,
+        peer_id: int,
+        msg_sender: dict[str, Any],
+        *,
+        cache_fallback: bool = False,
+    ) -> dict[str, Any]:
+        store = self.adblock.store
+        peer = store.get_peer(self.owner_user_id, peer_id)
+        now = int(time.time())
+        if peer["profile"] and (now - int(peer["profile_cached_at"]) < 21600):
+            return peer["profile"]
+
+        first = str(msg_sender.get("first_name") or "")
+        last = str(msg_sender.get("last_name") or "")
+        fallback = {
+            "full_name": f"{first} {last}".strip() or str(peer_id),
+            "username": msg_sender.get("username"),
+            "bio": "",
+        }
+        try:
+            chat_info = self.relay_tg.get_chat(peer_id)
+            cf = str(chat_info.get("first_name") or first)
+            cl = str(chat_info.get("last_name") or last)
+            profile = {
+                "full_name": f"{cf} {cl}".strip() or str(peer_id),
+                "username": chat_info.get("username") or msg_sender.get("username"),
+                "bio": str(chat_info.get("bio") or "").strip(),
+            }
+            store.cache_peer_profile(self.owner_user_id, peer_id, profile)
+            return profile
+        except Exception as exc:
+            LOG.debug("Relay getChat(%s) failed: %s", peer_id, exc)
+            if cache_fallback:
+                store.cache_peer_profile(self.owner_user_id, peer_id, fallback)
+            return fallback
+
+    def _resolve_peer_display(
+        self,
+        peer_id: int,
+        profile: dict[str, Any] | None = None,
+    ) -> tuple[str, str | None]:
+        prof = profile
+        if not prof or not str(prof.get("full_name") or "").strip():
+            prof = self._get_peer_profile(peer_id, {}, cache_fallback=True)
+        name = str(prof.get("full_name") or "").strip() or str(peer_id)
+        username = prof.get("username")
+        clean_un = str(username).lstrip("@").strip() if username else None
+        return name, (clean_un or None)
+
+    def _safe_send(
+        self,
+        chat_id: int,
+        text: str,
+        *,
+        reply_markup: dict[str, Any] | None = None,
+        disable_notification: bool = True,
+    ) -> dict[str, Any] | None:
+        try:
+            return self.relay_tg.send_message(
+                chat_id,
+                text,
+                reply_markup=reply_markup,
+                disable_notification=disable_notification,
+            )
+        except TelegramAPIError as exc:
+            if exc.code == 400 and "tg://user?id=" in text:
+                try:
+                    return self.relay_tg.send_message(
+                        chat_id,
+                        _strip_tg_links(text),
+                        reply_markup=reply_markup,
+                        disable_notification=disable_notification,
+                    )
+                except Exception as retry_exc:
+                    LOG.error("Relay retry send_message failed to %s: %s", chat_id, retry_exc)
+                    return None
+            LOG.error("Relay failed to send message to %s: %s", chat_id, exc)
+            return None
+        except Exception as exc:
+            LOG.error("Relay failed to send message to %s: %s", chat_id, exc)
+            return None
+
+    def _safe_edit(
+        self,
+        chat_id: int,
+        message_id: int,
+        text: str,
+        *,
+        reply_markup: dict[str, Any] | None = None,
+    ) -> bool:
+        if not chat_id or not message_id:
+            return False
+        try:
+            self.relay_tg.edit_message_text(chat_id, message_id, text, reply_markup=reply_markup)
+            return True
+        except TelegramAPIError as exc:
+            if "message is not modified" in exc.description.lower():
+                return False
+            if exc.code == 400 and "tg://user?id=" in text:
+                try:
+                    self.relay_tg.edit_message_text(
+                        chat_id,
+                        message_id,
+                        _strip_tg_links(text),
+                        reply_markup=reply_markup,
+                    )
+                    return True
+                except Exception as retry_exc:
+                    LOG.debug("Relay retry editMessageText failed: %s", retry_exc)
+                    return False
+            LOG.debug("Relay editMessageText failed: %s", exc)
+            return False
+        except Exception as exc:
+            LOG.debug("Relay editMessageText failed: %s", exc)
+            return False
+
+    def sync_bot_commands(self) -> None:
+        if not hasattr(self.relay_tg, "set_my_commands"):
+            return
+        try:
+            self.relay_tg.set_my_commands([])
+        except Exception as exc:
+            LOG.warning("Relay setMyCommands (default) skipped: %s", exc)
+        try:
+            self.relay_tg.set_my_commands(
+                RELAY_OWNER_COMMANDS,
+                scope={"type": "chat", "chat_id": self.owner_user_id},
+            )
+        except Exception as exc:
+            LOG.warning("Relay setMyCommands (owner) skipped: %s", exc)
+
+    def handle_update(self, upd: dict[str, Any]) -> None:
+        if "message" in upd:
+            self.handle_message(upd["message"])
+        elif "edited_message" in upd:
+            self.handle_message(upd["edited_message"], is_edited=True)
+        elif "callback_query" in upd:
+            self.handle_callback_query(upd["callback_query"])
+
+    def handle_message(self, msg: dict[str, Any], *, is_edited: bool = False) -> None:
+        chat = msg.get("chat") or {}
+        if chat.get("type") != "private":
+            return
+        sender = msg.get("from") or {}
+        if sender.get("is_bot"):
+            return
+        sender_id = int(sender.get("id") or 0)
+        peer_id = int(chat.get("id") or 0)
+        msg_id = int(msg.get("message_id") or 0)
+        if not sender_id or not peer_id:
+            return
+
+        if sender_id == self.owner_user_id and peer_id == self.owner_user_id:
+            if is_edited:
+                return
+            self._handle_owner_message(msg)
+            return
+
+        if sender_id != peer_id:
+            return
+        self._handle_stranger_message(msg, peer_id, sender, msg_id, is_edited=is_edited)
+
+    def _track_cold_msg(self, peer_id: int, msg_id: int) -> bool:
+        with self._lock:
+            seen_list = self._seen_cold_msg_ids.get(peer_id)
+            already_seen = bool(seen_list and msg_id in seen_list)
+            if not already_seen and msg_id:
+                if seen_list is None:
+                    if len(self._seen_cold_msg_ids) >= _MAX_TRACKED_COLD_PEERS:
+                        oldest_key = next(iter(self._seen_cold_msg_ids))
+                        self._seen_cold_msg_ids.pop(oldest_key, None)
+                    seen_list = []
+                    self._seen_cold_msg_ids[peer_id] = seen_list
+                seen_list.append(msg_id)
+                if len(seen_list) > _MAX_SEEN_IDS_PER_PEER:
+                    del seen_list[:-_MAX_SEEN_IDS_PER_PEER]
+            return already_seen
+
+    def _handle_stranger_message(
+        self,
+        msg: dict[str, Any],
+        peer_id: int,
+        sender: dict[str, Any],
+        msg_id: int,
+        *,
+        is_edited: bool,
+    ) -> None:
+        text = str(msg.get("text") or "").strip()
+        cmd = text.split(None, 1)[0].split("@", 1)[0].lower() if text.startswith("/") else ""
+        if not is_edited and cmd == "/start":
+            self._safe_send(
+                peer_id,
+                html.escape(self._get_welcome_text()),
+                disable_notification=False,
+            )
+            return
+
+        store = self.adblock.store
+        peer = store.get_peer(self.owner_user_id, peer_id)
+        if peer["status"] == "blocked":
+            LOG.info("Relay ignored message %s from blacklisted peer %s", msg_id, peer_id)
+            return
+        if peer["status"] == "trusted":
+            self._forward_to_owner(peer_id, msg_id, msg_sender=sender, profile=peer["profile"])
+            return
+
+        already_seen = self._track_cold_msg(peer_id, msg_id)
+        if not (is_edited and already_seen) and int(peer["incoming_count"]) >= self.adblock.cold_start_max_messages:
+            self._forward_to_owner(peer_id, msg_id, msg_sender=sender, profile=peer["profile"])
+            return
+
+        profile = self._get_peer_profile(peer_id, sender)
+        signals = extract_signals(msg, profile)
+        snippet = build_snippet(signals)
+        peer = store.record_incoming_cold_message(
+            self.owner_user_id,
+            peer_id,
+            msg_id,
+            snippet,
+            max_window=self.adblock.cold_start_max_messages + 2,
+            increment_count=not (is_edited and already_seen),
+            track_msg_id=False,
+        )
+
+        owner_keywords = self.adblock._get_user_keywords(self.owner_user_id)
+        if owner_keywords:
+            signals["owner_whitelist_keywords"] = owner_keywords
+        verdict = fast_rule_check(signals, peer["recent_context"][:-1], whitelist_keywords=owner_keywords)
+        if verdict is None:
+            verdict = self._classify_with_fallback(peer_id, signals, peer["recent_context"])
+            if verdict is None:
+                self._forward_to_owner(peer_id, msg_id, msg_sender=sender, profile=profile)
+                return
+
+        latest_peer = store.get_peer(self.owner_user_id, peer_id)
+        if latest_peer["status"] == "trusted":
+            LOG.info("Relay skipping verdict for peer %s (owner replied while LLM was running)", peer_id)
+            self._forward_to_owner(peer_id, msg_id, msg_sender=sender, profile=profile)
+            return
+
+        if verdict.verdict == "spam" and verdict.confidence >= self.adblock.spam_confidence:
+            auto_banned = False
+            if self.adblock._is_auto_ban_enabled(self.owner_user_id):
+                store.set_peer_status(self.owner_user_id, peer_id, "blocked", "auto_spam_ban")
+                auto_banned = True
+                LOG.info("Relay auto-blacklisted spam peer %s for owner %s", peer_id, self.owner_user_id)
+            content_log = "\n".join(peer["recent_context"]) or snippet
+            entry_id = store.add_recycle_entry(
+                owner_user_id=self.owner_user_id,
+                connection_id=RELAY_CONNECTION_ID,
+                peer_id=peer_id,
+                peer_name=signals["sender_name"],
+                peer_username=signals["sender_username"],
+                peer_bio=signals["sender_bio"],
+                verdict="spam",
+                category=verdict.category,
+                confidence=verdict.confidence,
+                reason=verdict.reason_zh,
+                deleted=True,
+                deleted_msg_ids=[msg_id],
+                content_summary=content_log,
+            )
+            self._notify_recycle_card(entry_id, verdict, signals, content_log, peer_id, auto_banned=auto_banned)
+            return
+
+        if verdict.verdict in ("spam", "suspicious") and verdict.confidence >= self.adblock.suspicious_confidence:
+            content_log = "\n".join(peer["recent_context"]) or snippet
+            entry_id = store.add_recycle_entry(
+                owner_user_id=self.owner_user_id,
+                connection_id=RELAY_CONNECTION_ID,
+                peer_id=peer_id,
+                peer_name=signals["sender_name"],
+                peer_username=signals["sender_username"],
+                peer_bio=signals["sender_bio"],
+                verdict="suspicious",
+                category=verdict.category,
+                confidence=verdict.confidence,
+                reason=verdict.reason_zh,
+                deleted=False,
+                deleted_msg_ids=[msg_id],
+                content_summary=content_log,
+            )
+            self._forward_to_owner(peer_id, msg_id, msg_sender=sender, profile=profile, suppress_header=True)
+            self._notify_suspicious_card(entry_id, verdict, signals, content_log, peer_id, msg_id)
+            return
+
+        self._forward_to_owner(peer_id, msg_id, msg_sender=sender, profile=profile)
+
+    def _classify_with_fallback(
+        self,
+        peer_id: int,
+        signals: dict[str, Any],
+        recent_context: list[str],
+    ) -> Verdict | None:
+        from main import _today_key
+
+        owner_id = self.owner_user_id
+        store = self.adblock.store
+        clf, engine_kind = self.adblock._resolve_runtime_classifier(owner_id)
+        if engine_kind == "shared":
+            raw_lim = self.adblock._daily_llm_limit_for(owner_id)
+            eff_lim = raw_lim if raw_lim > 0 else 0
+            ok_quota, used_calls = store.try_consume_llm_quota(owner_id, _today_key(), eff_lim)
+            if not ok_quota:
+                LOG.warning(
+                    "Relay daily shared LLM quota exceeded for user %s (%s/%s); forwarding peer %s",
+                    owner_id,
+                    used_calls,
+                    eff_lim,
+                    peer_id,
+                )
+                return None
+        elif engine_kind == "default":
+            if self.adblock._is_byok_only(owner_id):
+                LOG.info("Relay skipping LLM for BYOK-only user %s peer=%s; forwarding", owner_id, peer_id)
+                self.adblock._notify_byok_required(owner_id, owner_id)
+                return None
+            ok_quota, used_calls, limit_calls = self.adblock._try_consume_llm_quota(owner_id)
+            if not ok_quota:
+                LOG.warning(
+                    "Relay daily LLM quota exceeded for user %s (%s/%s); forwarding peer %s",
+                    owner_id,
+                    used_calls,
+                    limit_calls,
+                    peer_id,
+                )
+                return None
+
+        image_bytes = None
+        if signals["photo_file_id"]:
+            try:
+                image_bytes = self.relay_tg.download_file_bytes(signals["photo_file_id"])
+            except Exception as exc:
+                LOG.warning("Relay photo download failed for %s: %s", peer_id, exc)
+
+        try:
+            verdict = clf.classify(signals, recent_context, image_bytes)
+            if engine_kind == "byok":
+                store.increment_daily_byok_usage(owner_id, _today_key())
+            guarded = apply_post_llm_guardrails(
+                verdict,
+                signals,
+                suspicious_confidence=self.adblock.suspicious_confidence,
+            )
+            if guarded is not verdict:
+                LOG.info(
+                    "Relay post-LLM guardrail downgraded owner=%s peer=%s from %s(%.2f) -> %s(%.2f)",
+                    owner_id,
+                    peer_id,
+                    verdict.verdict,
+                    verdict.confidence,
+                    guarded.verdict,
+                    guarded.confidence,
+                )
+                verdict = guarded
+            LOG.info(
+                "Relay LLM verdict owner=%s engine=%s model=%s peer=%s media=%s -> %s (%.2f, %s): %s",
+                owner_id,
+                engine_kind,
+                getattr(clf, "model", ""),
+                peer_id,
+                signals["media_kind"],
+                verdict.verdict,
+                verdict.confidence,
+                verdict.category,
+                verdict.reason_zh,
+            )
+            return verdict
+        except Exception as exc:
+            is_parse_err = isinstance(exc, (LLMResponseParseError, ValueError)) and not isinstance(
+                exc, urllib.error.HTTPError
+            )
+            if isinstance(exc, urllib.error.HTTPError):
+                err_tag = f"HTTP {exc.code}"
+            elif isinstance(exc, LLMResponseParseError):
+                err_tag = f"响应解析异常({exc.reason})"
+            else:
+                err_tag = type(exc).__name__
+            LOG.error(
+                "Relay LLM classification failed owner=%s engine=%s peer=%s: %s",
+                owner_id,
+                engine_kind,
+                peer_id,
+                err_tag,
+            )
+            if engine_kind == "byok":
+                self.adblock._notify_byok_runtime_error(owner_id, owner_id, err_tag, is_parse_error=is_parse_err)
+            elif engine_kind == "shared":
+                admin_id = self.adblock.allowed_owner_id()
+                if admin_id is not None and store.get_user_api_config(admin_id):
+                    shared_detail = f"共享通道{err_tag}" if is_parse_err else f"共享通道调用失败({err_tag})"
+                    self.adblock._notify_byok_runtime_error(admin_id, admin_id, shared_detail, is_parse_error=is_parse_err)
+            return None
+
+    def _forward_to_owner(
+        self,
+        peer_id: int,
+        msg_id: int,
+        *,
+        msg_sender: dict[str, Any] | None = None,
+        profile: dict[str, Any] | None = None,
+        suppress_header: bool = False,
+    ) -> dict[str, Any] | None:
+        if not msg_id:
+            return None
+        try:
+            fwd = self.relay_tg.forward_message(
+                self.owner_user_id,
+                peer_id,
+                msg_id,
+                disable_notification=False,
+            )
+        except Exception as exc:
+            LOG.error("Relay forwardMessage failed for peer %s msg %s: %s", peer_id, msg_id, exc)
+            return None
+
+        fwd_msg_id = int((fwd or {}).get("message_id") or 0)
+        if fwd_msg_id:
+            self.adblock.store.save_relay_mapping(fwd_msg_id, peer_id, msg_id)
+
+        origin = (fwd or {}).get("forward_origin")
+        if isinstance(origin, dict):
+            is_hidden_forward = origin.get("type") != "user"
+        else:
+            is_hidden_forward = "forward_from" not in (fwd or {})
+
+        now_mono = time.monotonic()
+        with self._lock:
+            need_header = (
+                is_hidden_forward
+                or (self._last_relayed_peer_id != peer_id)
+                or (now_mono - self._last_relayed_at > _BURST_HEADER_INTERVAL_SEC)
+            )
+            self._last_relayed_peer_id = peer_id
+            self._last_relayed_at = now_mono
+
+        if need_header and not suppress_header:
+            self._send_sender_header_card(
+                peer_id,
+                msg_id,
+                msg_sender=msg_sender,
+                profile=profile,
+                is_hidden_forward=is_hidden_forward,
+            )
+        return fwd
+
+    def _send_sender_header_card(
+        self,
+        peer_id: int,
+        peer_msg_id: int,
+        *,
+        msg_sender: dict[str, Any] | None = None,
+        profile: dict[str, Any] | None = None,
+        is_hidden_forward: bool = False,
+    ) -> None:
+        prof = profile or self._get_peer_profile(peer_id, msg_sender or {}, cache_fallback=True)
+        name, username = self._resolve_peer_display(peer_id, prof)
+        peer = self.adblock.store.get_peer(self.owner_user_id, peer_id)
+        status = peer["status"]
+        peer_link = self.adblock._format_peer_link(peer_id, name, username)
+        status_note = " | ✅ 白名单" if status == "trusted" else ""
+        hidden_note = "\n🔒 对方开启了转发隐私，请<b>回复此消息或上方转发</b>回信。" if is_hidden_forward else ""
+        bio = str(prof.get("bio") or "").strip()
+        bio_line = f"\n🪪 <b>简介</b>：{html.escape(bio[:120])}" if bio else ""
+        text = f"💬 <b>来自</b> {peer_link} [<code>{peer_id}</code>]{status_note}{bio_line}{hidden_note}"
+        markup = {"inline_keyboard": [self._header_action_buttons(peer_id, status)]}
+        sent = self._safe_send(self.owner_user_id, text, reply_markup=markup, disable_notification=True)
+        card_mid = int((sent or {}).get("message_id") or 0)
+        if card_mid:
+            self.adblock.store.save_relay_mapping(card_mid, peer_id, peer_msg_id)
+
+    @staticmethod
+    def _header_action_buttons(peer_id: int, status: str) -> list[dict[str, str]]:
+        if status == "trusted":
+            return [
+                {"text": "🚫 拉黑", "callback_data": f"rly_banp:{peer_id}"},
+                {"text": "↩️ 移出白名单", "callback_data": f"rly_resetp:{peer_id}"},
+            ]
+        if status == "blocked":
+            return [
+                {"text": "✅ 误拦加白", "callback_data": f"rly_allowp:{peer_id}"},
+                {"text": "↩️ 取消拉黑", "callback_data": f"rly_resetp:{peer_id}"},
+            ]
+        return [
+            {"text": "✅ 加白", "callback_data": f"rly_allowp:{peer_id}"},
+            {"text": "🚫 拉黑", "callback_data": f"rly_banp:{peer_id}"},
+        ]
+
+    def _notify_recycle_card(
+        self,
+        entry_id: int,
+        verdict: Verdict,
+        signals: dict[str, Any],
+        content_log: str,
+        peer_id: int,
+        *,
+        auto_banned: bool,
+    ) -> None:
+        from main import CATEGORY_LABELS
+
+        title = (
+            "🛡️ <b>双向传话已拦截广告并自动拉黑</b>"
+            if auto_banned
+            else "🛡️ <b>双向传话已拦截广告（未转发给你）</b>"
+        )
+        auto_ban_line = (
+            "🚫 <b>自动屏蔽</b>：已同步加入共享黑名单，后续该账号私聊/传话都将 0 Token 静默丢弃。\n"
+            if auto_banned
+            else ""
+        )
+        second_btn = (
+            {"text": "↩️ 取消拉黑", "callback_data": f"rly_reset:{entry_id}"}
+            if auto_banned
+            else {"text": "🚫 永久拉黑", "callback_data": f"rly_ban:{entry_id}"}
+        )
+        engine = "AI 精判" if verdict.used_llm else "特征快筛"
+        cat_label = CATEGORY_LABELS.get(verdict.category, verdict.category)
+        text = (
+            f"{title}\n"
+            f"{self.adblock._format_peer_header(signals['sender_name'], signals['sender_username'], peer_id, signals['sender_bio'])}\n"
+            f"🏷️ <b>类型</b>：{html.escape(cat_label)}（{engine} {int(verdict.confidence * 100)}%）\n"
+            f"💡 <b>原因</b>：{html.escape(verdict.reason_zh)}\n"
+            f"{auto_ban_line}"
+            f"📦 <b>回收站存档 #{entry_id}</b>：\n"
+            f"<blockquote expandable>{html.escape(content_log[:1500])}</blockquote>"
+        )
+        markup = {
+            "inline_keyboard": [
+                [
+                    {"text": "✅ 误拦加白并补发", "callback_data": f"rly_allow:{entry_id}"},
+                    second_btn,
+                ]
+            ]
+        }
+        self._safe_send(self.owner_user_id, text, reply_markup=markup, disable_notification=True)
+
+    def _notify_suspicious_card(
+        self,
+        entry_id: int,
+        verdict: Verdict,
+        signals: dict[str, Any],
+        content_log: str,
+        peer_id: int,
+        peer_msg_id: int,
+    ) -> None:
+        from main import CATEGORY_LABELS
+
+        cat_label = CATEGORY_LABELS.get(verdict.category, verdict.category)
+        text = (
+            f"🧐 <b>双向传话疑似骚扰提醒（已转发，可直接回复处理）</b>\n"
+            f"{self.adblock._format_peer_header(signals['sender_name'], signals['sender_username'], peer_id, signals['sender_bio'])}\n"
+            f"🏷️ <b>类型</b>：{html.escape(cat_label)}（置信度 {int(verdict.confidence * 100)}%）\n"
+            f"💡 <b>原因</b>：{html.escape(verdict.reason_zh)}\n"
+            f"<blockquote expandable>{html.escape(content_log[:1200])}</blockquote>"
+        )
+        markup = {
+            "inline_keyboard": [
+                [
+                    {"text": "🚫 拉黑", "callback_data": f"rly_ban:{entry_id}"},
+                    {"text": "✅ 正常加白", "callback_data": f"rly_allow:{entry_id}"},
+                ]
+            ]
+        }
+        sent = self._safe_send(self.owner_user_id, text, reply_markup=markup, disable_notification=True)
+        card_mid = int((sent or {}).get("message_id") or 0)
+        if card_mid:
+            self.adblock.store.save_relay_mapping(card_mid, peer_id, peer_msg_id)
+
+    def _handle_owner_message(self, msg: dict[str, Any]) -> None:
+        msg_id = int(msg.get("message_id") or 0)
+        text = str(msg.get("text") or "").strip()
+        reply_to = msg.get("reply_to_message")
+
+        if text.startswith("/"):
+            cmd_token, _, rest = text.partition(" ")
+            cmd = cmd_token.split("@", 1)[0].lower()
+            if cmd in ("/start", "/status"):
+                self._send_status_card()
+                return
+            if cmd == "/setwelcome":
+                self._handle_setwelcome(rest.strip())
+                return
+            if cmd in ("/ban", "/allow"):
+                self._handle_owner_status_cmd(cmd, rest.strip(), reply_to)
+                return
+
+        if isinstance(reply_to, dict) and reply_to.get("message_id"):
+            self._handle_owner_reply(msg_id, int(reply_to["message_id"]))
+            return
+
+        self._safe_send(
+            self.owner_user_id,
+            "💡 请直接<b>回复</b>某条转发消息来回信给对方，或发送 /status 查看状态。",
+            disable_notification=False,
+        )
+
+    def _send_status_card(self) -> None:
+        store = self.adblock.store
+        uid = self.owner_user_id
+        st = store.stats(uid)
+        user_kws = self.adblock._get_user_keywords(uid)
+        custom_cfg = store.get_user_api_config(uid)
+        if custom_cfg:
+            eff_model = str(custom_cfg.get("model") or "").strip() or self.adblock._default_model()
+            ai_desc = f"🔑 共享自有 Key（<code>{html.escape(mask_api_key(str(custom_cfg['api_key'])))}</code> | <code>{html.escape(eff_model)}</code>）"
+        elif self.adblock._shares_admin_key(uid):
+            s_model, _eff, _is_byok = self.adblock._admin_effective_summary()
+            ai_desc = f"🤝 共享管理员配置（<code>{html.escape(s_model)}</code>）"
+        elif self.adblock._is_byok_only(uid):
+            ai_desc = "⚠️ 未配置自有 Key（仅快筛生效，请在主控制台 /apikey 配置）"
+        else:
+            ai_desc = f"系统默认（<code>{html.escape(self.adblock._default_model())}</code>）"
+
+        un = str(self.bot_info.get("username") or "").strip()
+        bot_label = f"@{html.escape(un)}" if un else "当前双向机器人"
+        welcome = self._get_welcome_text()
+        text = (
+            f"📮 <b>双向传话与广告拦截状态</b>（{bot_label}）\n\n"
+            f"• AI 通道：{ai_desc}\n"
+            f"• 共享白名单：<b>{st['trusted']}</b> | 共享黑名单：<b>{st['blocked']}</b>\n"
+            f"• 共享放行词：内置流媒体 + <b>{len(user_kws)}</b> 个自定义词\n"
+            f"• 累计拦截：<b>{st['deleted']}</b> 次 | 可疑提醒：<b>{st['flagged']}</b> 次\n"
+            f"• 当前欢迎语：<code>{html.escape(welcome[:200])}</code>\n\n"
+            "<b>用法说明</b>：\n"
+            "• 直接<b>回复</b>任意转发消息或发件人卡片，即可原样回信并自动加白\n"
+            "• 回复消息发送 <code>/ban</code> 或 <code>/allow</code>（也可后跟数字 ID）快速拉黑/加白\n"
+            "• 发送 <code>/setwelcome 文案</code> 修改陌生人 /start 欢迎语（<code>/setwelcome -</code> 恢复默认）"
+        )
+        self._safe_send(self.owner_user_id, text, disable_notification=False)
+
+    def _handle_setwelcome(self, arg: str) -> None:
+        store = self.adblock.store
+        if not arg:
+            cur = self._get_welcome_text()
+            self._safe_send(
+                self.owner_user_id,
+                f"📝 <b>当前陌生人 /start 欢迎语</b>：\n<code>{html.escape(cur)}</code>\n\n"
+                "发送 <code>/setwelcome 新欢迎语</code> 修改，或发送 <code>/setwelcome -</code> 恢复默认。",
+                disable_notification=False,
+            )
+            return
+        if arg == "-":
+            store.set_kv("relay_welcome", "")
+            self._safe_send(
+                self.owner_user_id,
+                f"↩️ 已恢复默认欢迎语：\n<code>{html.escape(self.default_welcome)}</code>",
+                disable_notification=False,
+            )
+            return
+        trimmed = arg[:1000]
+        store.set_kv("relay_welcome", trimmed)
+        self._safe_send(
+            self.owner_user_id,
+            f"✅ 欢迎语已更新为：\n<code>{html.escape(trimmed)}</code>",
+            disable_notification=False,
+        )
+
+    def _handle_owner_status_cmd(self, cmd: str, arg: str, reply_to: Any) -> None:
+        store = self.adblock.store
+        target_id: int | None = None
+        if arg and arg.lstrip("-").isdigit():
+            target_id = int(arg)
+        elif isinstance(reply_to, dict) and reply_to.get("message_id"):
+            mapping = store.get_relay_mapping(int(reply_to["message_id"]))
+            if mapping:
+                target_id = int(mapping["peer_id"])
+
+        if target_id is None:
+            self._safe_send(
+                self.owner_user_id,
+                f"用法：请<b>回复</b>对方的转发消息发送 <code>{cmd}</code>，或指定数字 ID：<code>{cmd} 123456789</code>",
+                disable_notification=False,
+            )
+            return
+
+        name, username = self._resolve_peer_display(target_id)
+        link = self.adblock._format_peer_link(target_id, name, username)
+        if cmd == "/ban":
+            store.set_peer_status(self.owner_user_id, target_id, "blocked", "cmd_ban")
+            self._safe_send(
+                self.owner_user_id,
+                f"🚫 已将 {link} [<code>{target_id}</code>] 加入共享黑名单，后续消息将静默拦截。",
+                disable_notification=False,
+            )
+        else:
+            store.set_peer_status(self.owner_user_id, target_id, "trusted", "cmd_allow")
+            self._safe_send(
+                self.owner_user_id,
+                f"✅ 已将 {link} [<code>{target_id}</code>] 加入共享白名单。",
+                disable_notification=False,
+            )
+
+    def _handle_owner_reply(self, msg_id: int, reply_msg_id: int) -> None:
+        store = self.adblock.store
+        mapping = store.get_relay_mapping(reply_msg_id)
+        if not mapping:
+            self._safe_send(
+                self.owner_user_id,
+                "⚠️ 找不到该消息对应的联系人记录（可能是旧平台或系统提示消息）。",
+                disable_notification=False,
+            )
+            return
+
+        peer_id = int(mapping["peer_id"])
+        try:
+            self.relay_tg.copy_message(peer_id, self.owner_user_id, msg_id)
+        except TelegramAPIError as exc:
+            self._safe_send(
+                self.owner_user_id,
+                f"⚠️ 回复发送失败（对方可能已停用或屏蔽机器人）：<code>{html.escape(exc.description)}</code>",
+                disable_notification=False,
+            )
+            return
+        except Exception as exc:
+            self._safe_send(
+                self.owner_user_id,
+                f"⚠️ 回复发送异常：{html.escape(str(exc))}",
+                disable_notification=False,
+            )
+            return
+
+        peer = store.get_peer(self.owner_user_id, peer_id)
+        if peer["status"] != "trusted":
+            store.set_peer_status(self.owner_user_id, peer_id, "trusted", "owner_replied")
+            LOG.info("Relay auto-whitelisted peer %s (owner replied)", peer_id)
+        if not peer["profile"]:
+            self._get_peer_profile(peer_id, {}, cache_fallback=True)
+
+        self.relay_tg.set_message_reaction(self.owner_user_id, msg_id, "👍")
+
+    def handle_callback_query(self, cb: dict[str, Any]) -> None:
+        cb_id = str(cb["id"])
+        uid = int((cb.get("from") or {}).get("id") or 0)
+        if uid != self.owner_user_id:
+            self.relay_tg.answer_callback_query(cb_id, "无权限操作", show_alert=True)
+            return
+
+        data = str(cb.get("data") or "")
+        if ":" not in data:
+            self.relay_tg.answer_callback_query(cb_id)
+            return
+        action, raw_id = data.split(":", 1)
+        msg_obj = cb.get("message") or {}
+        chat_id = int((msg_obj.get("chat") or {}).get("id") or 0)
+        message_id = int(msg_obj.get("message_id") or 0)
+        store = self.adblock.store
+
+        if action in ("rly_allowp", "rly_banp", "rly_resetp"):
+            if not raw_id.lstrip("-").isdigit():
+                self.relay_tg.answer_callback_query(cb_id, "用户 ID 无效")
+                return
+            peer_id = int(raw_id)
+            name, username = self._resolve_peer_display(peer_id)
+            peer_link = self.adblock._format_peer_link(peer_id, name, username)
+            if action == "rly_allowp":
+                store.set_peer_status(self.owner_user_id, peer_id, "trusted", "manual_allow")
+                new_status = "trusted"
+                status_label = "✅ 已加入共享白名单"
+                toast = "已加入白名单"
+            elif action == "rly_banp":
+                store.set_peer_status(self.owner_user_id, peer_id, "blocked", "manual_ban")
+                new_status = "blocked"
+                status_label = "🚫 已加入共享黑名单"
+                toast = "已加入黑名单"
+            else:
+                store.set_peer_status(self.owner_user_id, peer_id, "unknown", "btn_reset")
+                new_status = "unknown"
+                status_label = "↩️ 已恢复默认审查"
+                toast = "已恢复默认"
+
+            card_text = f"💬 <b>来自</b> {peer_link} [<code>{peer_id}</code>] | {status_label}"
+            markup = {"inline_keyboard": [self._header_action_buttons(peer_id, new_status)]}
+            self._safe_edit(chat_id, message_id, card_text, reply_markup=markup)
+            self.relay_tg.answer_callback_query(cb_id, toast)
+            return
+
+        if action not in ("rly_allow", "rly_ban", "rly_reset"):
+            self.relay_tg.answer_callback_query(cb_id)
+            return
+
+        try:
+            entry_id = int(raw_id)
+        except ValueError:
+            self.relay_tg.answer_callback_query(cb_id, "记录无效")
+            return
+
+        entry = store.get_recycle_entry(entry_id)
+        if not entry or int(entry["owner_user_id"]) != self.owner_user_id:
+            self.relay_tg.answer_callback_query(cb_id, "找不到该记录")
+            return
+
+        peer_id = int(entry["peer_id"])
+        peer_link = self.adblock._format_peer_link(peer_id, entry.get("peer_name"), entry.get("peer_username"))
+
+        if action == "rly_allow":
+            store.set_peer_status(self.owner_user_id, peer_id, "trusted", "manual_allow")
+            resend_note = ""
+            if entry["deleted"] and entry["deleted_msg_ids"]:
+                target_mid = int(entry["deleted_msg_ids"][-1])
+                try:
+                    fwd = self.relay_tg.forward_message(
+                        self.owner_user_id,
+                        peer_id,
+                        target_mid,
+                        disable_notification=False,
+                    )
+                    fwd_mid = int((fwd or {}).get("message_id") or 0)
+                    if fwd_mid:
+                        store.save_relay_mapping(fwd_mid, peer_id, target_mid)
+                    resend_note = "并已补发原消息给你，"
+                except Exception as exc:
+                    LOG.warning("Relay resend after allow failed for peer %s: %s", peer_id, exc)
+                    resend_note = "（原消息补发失败，但"
+            if resend_note.startswith("（"):
+                note = f"✅ 已将 {peer_link} 加入共享白名单{resend_note}后续消息将正常转发）。"
+            else:
+                note = f"✅ 已将 {peer_link} 加入共享白名单{resend_note}后续消息不再拦截。"
+            follow_markup = {
+                "inline_keyboard": [[{"text": "↩️ 撤销加白", "callback_data": f"rly_reset:{entry_id}"}]]
+            }
+            toast = "已加白"
+        elif action == "rly_ban":
+            store.set_peer_status(self.owner_user_id, peer_id, "blocked", "manual_ban")
+            note = f"🚫 已将 {peer_link} 加入共享黑名单，后续发信将静默拦截。"
+            follow_markup = {
+                "inline_keyboard": [[{"text": "↩️ 撤销拉黑", "callback_data": f"rly_reset:{entry_id}"}]]
+            }
+            toast = "已拉黑"
+        else:
+            store.set_peer_status(self.owner_user_id, peer_id, "unknown", "btn_reset")
+            note = f"↩️ 已将 {peer_link} 恢复为默认审查状态。"
+            follow_markup = {
+                "inline_keyboard": [
+                    [
+                        {"text": "✅ 加白", "callback_data": f"rly_allow:{entry_id}"},
+                        {"text": "🚫 拉黑", "callback_data": f"rly_ban:{entry_id}"},
+                    ]
+                ]
+            }
+            toast = "已恢复默认"
+
+        old_html = (
+            f"📦 <b>双向记录 #{entry_id}</b> | {peer_link}\n"
+            f"🏷️ 原因：{html.escape(entry['reason'])}\n"
+            f"<blockquote expandable>{html.escape(entry['content_summary'][:1400])}</blockquote>\n\n"
+            f"{note}"
+        )
+        self._safe_edit(chat_id, message_id, old_html, reply_markup=follow_markup)
+        self.relay_tg.answer_callback_query(cb_id, toast)
+
+
+def _sleep_interruptibly(
+    delay: float,
+    stop_check: Callable[[], bool],
+    sleep_fn: Callable[[float], None],
+) -> None:
+    if sleep_fn is time.sleep:
+        remaining = delay
+        while remaining > 0 and not stop_check():
+            step = min(0.5, remaining)
+            sleep_fn(step)
+            remaining -= step
+    else:
+        sleep_fn(delay)
+
+
+def _bootstrap_relay_bot(
+    relay_tg: Any,
+    relay_service: RelayBotService,
+    *,
+    stop_check: Callable[[], bool],
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> bool:
+    attempt = 0
+    delay = 2.0
+    while not stop_check():
+        attempt += 1
+        try:
+            me = relay_tg.get_me()
+            relay_service.bot_info = me
+            relay_service.adblock.relay_bot_username = str(me.get("username") or "").strip() or None
+            relay_tg.delete_webhook()
+            relay_service.sync_bot_commands()
+            LOG.info(
+                "Started relay bot @%s (id=%s, owner=%s)",
+                me.get("username"),
+                me.get("id"),
+                relay_service.owner_user_id,
+            )
+            return True
+        except TelegramAPIError as exc:
+            if exc.code in (401, 404):
+                LOG.error("Relay bot token invalid/rejected (%s); relay loop disabled", exc)
+                return False
+            LOG.warning("Relay bootstrap failed (attempt %d, retrying in %.0fs): %s", attempt, delay, exc)
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            LOG.warning("Relay bootstrap failed (attempt %d, retrying in %.0fs): %s", attempt, delay, exc)
+        _sleep_interruptibly(delay, stop_check, sleep_fn)
+        delay = min(30.0, delay * 2.0)
+    return False
+
+
+def _safe_relay_dispatch(relay_service: RelayBotService, upd: dict[str, Any]) -> None:
+    try:
+        relay_service.handle_update(upd)
+    except Exception:
+        LOG.exception("Unhandled error processing relay update %s", upd.get("update_id"))
+
+
+def run_relay_loop(
+    relay_tg: Any,
+    relay_service: RelayBotService,
+    *,
+    stop_check: Callable[[], bool],
+) -> None:
+    if not _bootstrap_relay_bot(relay_tg, relay_service, stop_check=stop_check):
+        return
+
+    store = relay_service.adblock.store
+    saved_offset = store.get_kv("relay_update_offset")
+    offset: int | None = int(saved_offset) if saved_offset else None
+
+    with ThreadPoolExecutor(max_workers=2, thread_name_prefix="rly") as pool:
+        while not stop_check():
+            try:
+                updates = relay_tg.get_updates(
+                    offset=offset,
+                    timeout=25,
+                    allowed_updates=["message", "edited_message", "callback_query"],
+                )
+                for upd in updates:
+                    offset = int(upd["update_id"]) + 1
+                    store.set_kv("relay_update_offset", str(offset))
+                    pool.submit(_safe_relay_dispatch, relay_service, upd)
+            except TelegramAPIError as exc:
+                if exc.code in (401, 404):
+                    LOG.error("Relay bot token rejected during polling (%s); stopping relay loop", exc)
+                    break
+                if exc.code == 409:
+                    LOG.warning("409 Conflict on relay getUpdates (old webhook/instance active?); backing off 5s")
+                    _sleep_interruptibly(5.0, stop_check, time.sleep)
+                else:
+                    LOG.warning("Relay Telegram API error: %s", exc)
+                    _sleep_interruptibly(3.0, stop_check, time.sleep)
+            except Exception as exc:
+                LOG.warning("Relay polling error: %s", exc)
+                _sleep_interruptibly(3.0, stop_check, time.sleep)
+
+    LOG.info("Relay loop stopped cleanly.")
