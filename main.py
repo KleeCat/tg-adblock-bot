@@ -817,6 +817,10 @@ class AdBlockService:
         if latest_peer["status"] == "trusted":
             LOG.info("Skipping verdict for peer %s (owner replied while LLM was running)", peer_id)
             return
+        if latest_peer["status"] == "blocked":
+            LOG.info("Skipping verdict for peer %s (blacklisted while LLM was running)", peer_id)
+            self._try_read_and_delete(cid, peer_id, [msg_id])
+            return
 
         if verdict.verdict == "spam" and verdict.confidence >= self.spam_confidence:
             ids_to_delete = list(peer["pending_msg_ids"]) or [msg_id]
@@ -3527,9 +3531,14 @@ def run_forever() -> None:
         LOG.info("Stopped cleanly.")
         return
 
-    from relay import RelayBotConfig, RelayManager, load_relay_configs_from_env
+    from relay import DEFAULT_RELAY_BURST_WINDOW_SEC, RelayBotConfig, RelayManager, load_relay_configs_from_env
 
-    relay_manager = RelayManager(service, client_factory=TelegramClient)
+    raw_burst = str(os.environ.get("RELAY_BURST_WINDOW_SEC") or "").strip()
+    try:
+        burst_window = float(raw_burst) if raw_burst else DEFAULT_RELAY_BURST_WINDOW_SEC
+    except ValueError:
+        burst_window = DEFAULT_RELAY_BURST_WINDOW_SEC
+    relay_manager = RelayManager(service, client_factory=TelegramClient, burst_window_sec=burst_window)
     service.relay_manager = relay_manager
 
     primary_raw = store.get_kv("primary_owner_id") or ""

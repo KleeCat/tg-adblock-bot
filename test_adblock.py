@@ -2795,6 +2795,187 @@ class RelayBotTests(unittest.TestCase):
         self.assertEqual(self.tg.deleted_batches, [])
         self.assertEqual(self.store.get_peer(10001, 90001)["status"], "blocked")
 
+    def test_post_llm_blocked_race_drops_late_verdict(self) -> None:
+        orig_classify = self.clf.classify
+
+        def race_classify(signals: dict[str, Any], prior_context: list[str], image_bytes: bytes | None = None) -> Verdict:
+            self.store.set_peer_status(10001, 91001, "blocked", "concurrent_ban")
+            self.clf.verdict = Verdict("suspicious", 0.65, "normal", "并发晚返回的可疑误报", used_llm=True)
+            return orig_classify(signals, prior_context, image_bytes)
+
+        self.clf.classify = race_classify  # type: ignore[method-assign]
+        self.relay.handle_message(
+            {
+                "message_id": 9101,
+                "chat": {"id": 91001, "type": "private"},
+                "from": {"id": 91001, "first_name": "Race"},
+                "text": "总",
+            }
+        )
+        self.assertEqual(self.clf.calls, 1)
+        self.assertEqual(self.relay_tg.forwarded_messages, [])
+        self.assertEqual(self.relay_tg.sent_messages, [])
+        self.assertEqual(self.store.list_recent_recycle(10001), [])
+
+    def test_burst_merge_spam_single_llm_call_and_multi_resend_on_rly_allow(self) -> None:
+        captured_texts: list[str] = []
+        orig_classify = self.clf.classify
+
+        def capture_classify(signals: dict[str, Any], prior_context: list[str], image_bytes: bytes | None = None) -> Verdict:
+            captured_texts.append(signals["text"])
+            self.clf.verdict = Verdict("spam", 0.97, "black_market", "微信支付宝代收代付灰产引流", used_llm=True)
+            return orig_classify(signals, prior_context, image_bytes)
+
+        self.clf.classify = capture_classify  # type: ignore[method-assign]
+        relay_burst = RelayBotService(self.svc, self.relay_tg, owner_user_id=10001, burst_window_sec=0.12)
+        relay_burst.bot_info = self.relay_tg.get_me()
+        self.addCleanup(relay_burst.cancel_pending_bursts)
+
+        relay_burst.handle_message(
+            {
+                "message_id": 101,
+                "chat": {"id": 92001, "type": "private"},
+                "from": {"id": 92001, "first_name": "Han"},
+                "text": "总",
+            }
+        )
+        time.sleep(0.02)
+        relay_burst.handle_message(
+            {
+                "message_id": 102,
+                "chat": {"id": 92001, "type": "private"},
+                "from": {"id": 92001, "first_name": "Han"},
+                "text": "微信支付宝代收代付 24H在线",
+            }
+        )
+        self.assertEqual(self.clf.calls, 0)
+
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and not self.store.list_recent_recycle(10001):
+            time.sleep(0.02)
+
+        entries = self.store.list_recent_recycle(10001)
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(self.clf.calls, 1)
+        self.assertEqual(captured_texts[0], "总\n微信支付宝代收代付 24H在线")
+        self.assertEqual(self.relay_tg.forwarded_messages, [])
+        self.assertEqual(self.store.get_peer(10001, 92001)["status"], "blocked")
+        self.assertEqual(entries[0]["deleted_msg_ids"], [101, 102])
+
+        eid = entries[0]["id"]
+        card_mid = self.relay_tg.sent_messages[-1]["message_id"]
+        relay_burst.handle_callback_query(
+            {
+                "id": "cb_rly_allow_burst",
+                "from": {"id": 10001},
+                "data": f"rly_allow:{eid}",
+                "message": {"chat": {"id": 10001}, "message_id": card_mid},
+            }
+        )
+        self.assertEqual([f["orig_message_id"] for f in self.relay_tg.forwarded_messages], [101, 102])
+        self.assertEqual(self.store.get_peer(10001, 92001)["status"], "trusted")
+
+    def test_burst_merge_ham_dedup_header_peer_id(self) -> None:
+        self.clf.verdict = Verdict("ham", 0.1, "normal", "正常咨询", used_llm=True)
+        relay_burst = RelayBotService(self.svc, self.relay_tg, owner_user_id=10001, burst_window_sec=0.12)
+        relay_burst.bot_info = self.relay_tg.get_me()
+        self.addCleanup(relay_burst.cancel_pending_bursts)
+
+        relay_burst.handle_message(
+            {
+                "message_id": 201,
+                "chat": {"id": 92002, "type": "private"},
+                "from": {"id": 92002, "first_name": "GoodGuest", "username": "good_guest"},
+                "text": "你好",
+            }
+        )
+        time.sleep(0.02)
+        relay_burst.handle_message(
+            {
+                "message_id": 202,
+                "chat": {"id": 92002, "type": "private"},
+                "from": {"id": 92002, "first_name": "GoodGuest", "username": "good_guest"},
+                "text": "请问还有车位吗",
+            }
+        )
+
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and len(self.relay_tg.forwarded_messages) < 2:
+            time.sleep(0.02)
+
+        self.assertEqual(self.clf.calls, 1)
+        self.assertEqual([f["orig_message_id"] for f in self.relay_tg.forwarded_messages], [201, 202])
+        header_card = self.relay_tg.sent_messages[-1]["text"]
+        self.assertEqual(header_card.count("[<code>92002</code>]"), 1)
+
+        relay_burst.handle_message(
+            {
+                "message_id": 203,
+                "chat": {"id": 10001, "type": "private"},
+                "from": {"id": 10001, "first_name": "Cat"},
+                "text": "/ban 92002",
+            }
+        )
+        ban_notice = self.relay_tg.sent_messages[-1]["text"]
+        self.assertEqual(ban_notice.count("[<code>92002</code>]"), 1)
+
+    def test_burst_mixed_whitelist_keyword_and_spam_not_short_circuited(self) -> None:
+        self.svc.handle_bot_message(
+            {"chat": {"id": 10001, "type": "private"}, "from": {"id": 10001}, "text": "/addkw 香港节点"}
+        )
+        self.clf.verdict = Verdict("spam", 0.95, "promo_ad", "后续含推广引导", used_llm=True)
+        relay_burst = RelayBotService(self.svc, self.relay_tg, owner_user_id=10001, burst_window_sec=0.12)
+        relay_burst.bot_info = self.relay_tg.get_me()
+        self.addCleanup(relay_burst.cancel_pending_bursts)
+
+        relay_burst.handle_message(
+            {
+                "message_id": 301,
+                "chat": {"id": 92003, "type": "private"},
+                "from": {"id": 92003, "first_name": "Mixed"},
+                "text": "想买香港节点",
+            }
+        )
+        time.sleep(0.02)
+        relay_burst.handle_message(
+            {
+                "message_id": 302,
+                "chat": {"id": 92003, "type": "private"},
+                "from": {"id": 92003, "first_name": "Mixed"},
+                "text": "加我私聊领内部免费福利频道",
+            }
+        )
+
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and not self.store.list_recent_recycle(10001):
+            time.sleep(0.02)
+
+        self.assertEqual(self.clf.calls, 1)
+        self.assertEqual(self.relay_tg.forwarded_messages, [])
+        self.assertEqual(self.store.get_peer(10001, 92003)["status"], "blocked")
+
+    def test_main_business_post_llm_blocked_race_drops_silently(self) -> None:
+        orig_classify = self.clf.classify
+
+        def race_classify(signals: dict[str, Any], prior_context: list[str], image_bytes: bytes | None = None) -> Verdict:
+            self.store.set_peer_status(10001, 93001, "blocked", "concurrent_ban")
+            self.clf.verdict = Verdict("spam", 0.95, "promo_ad", "并发晚返回的判定", used_llm=True)
+            return orig_classify(signals, prior_context, image_bytes)
+
+        self.clf.classify = race_classify  # type: ignore[method-assign]
+        self.svc.handle_business_message(
+            {
+                "business_connection_id": "bc_1",
+                "message_id": 931,
+                "chat": {"id": 93001, "type": "private"},
+                "from": {"id": 93001, "first_name": "BizRace"},
+                "text": "我有渠道资源可以聊聊 @biz_race_test",
+            }
+        )
+        self.assertEqual(self.tg.deleted_batches, [("bc_1", [931])])
+        self.assertEqual(self.tg.sent_messages, [])
+        self.assertEqual(self.store.list_recent_recycle(10001), [])
+
     def test_multi_relay_isolation_same_msg_ids_welcome_and_status(self) -> None:
         shared_byok_clf = FakeClassifier(
             Verdict("ham", 0.05, "normal", "正常留言", used_llm=True),

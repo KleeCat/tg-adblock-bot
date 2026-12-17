@@ -30,7 +30,10 @@ LOG = logging.getLogger("tg-adblock")
 
 DEFAULT_RELAY_WELCOME = "你好！请直接发送你想说的话，我会帮你转达。"
 RELAY_CONNECTION_ID = "relay"
+DEFAULT_RELAY_BURST_WINDOW_SEC = 1.5
 _BURST_HEADER_INTERVAL_SEC = 600.0
+_MAX_BURST_MESSAGES = 6
+_MAX_BURST_WAIT_MULT = 2.5
 _MAX_TRACKED_COLD_PEERS = 500
 _MAX_SEEN_IDS_PER_PEER = 20
 
@@ -128,6 +131,83 @@ def _strip_tg_links(text: str) -> str:
     return _TG_USER_LINK_RE.sub(r"\1", text)
 
 
+@dataclass
+class _BurstItem:
+    msg: dict[str, Any]
+    sender: dict[str, Any]
+    msg_id: int
+    is_edited: bool
+
+
+@dataclass
+class _PendingBurst:
+    first_at: float
+    generation: int
+    items: list[_BurstItem]
+    timer: threading.Timer | None = None
+
+
+def _merge_burst_signals(signals_list: list[dict[str, Any]]) -> dict[str, Any]:
+    if not signals_list:
+        raise ValueError("signals_list must not be empty")
+    if len(signals_list) == 1:
+        return dict(signals_list[0])
+
+    def _join_unique_or_lines(key: str) -> str:
+        return "\n".join(str(s.get(key) or "") for s in signals_list if str(s.get(key) or "").strip())
+
+    def _last_nonempty(key: str, default: Any = "") -> Any:
+        for s in reversed(signals_list):
+            val = s.get(key)
+            if isinstance(val, str):
+                if val.strip():
+                    return val
+            elif val:
+                return val
+        return default
+
+    def _first_nonempty(key: str, default: Any = "") -> Any:
+        for s in signals_list:
+            val = s.get(key)
+            if isinstance(val, str):
+                if val.strip():
+                    return val
+            elif val:
+                return val
+        return default
+
+    non_text_media = ""
+    for s in signals_list:
+        mk = str(s.get("media_kind") or "text")
+        if mk != "text":
+            non_text_media = mk
+            break
+
+    merged: dict[str, Any] = {
+        "text": _join_unique_or_lines("text"),
+        "extra_text": _join_unique_or_lines("extra_text"),
+        "contact_info": _join_unique_or_lines("contact_info"),
+        "checklist_info": _join_unique_or_lines("checklist_info"),
+        "hidden_urls": list(dict.fromkeys(u for s in signals_list for u in (s.get("hidden_urls") or [])))[:8],
+        "entity_types": sorted({et for s in signals_list for et in (s.get("entity_types") or [])}),
+        "custom_emoji_count": sum(int(s.get("custom_emoji_count") or 0) for s in signals_list),
+        "forward_info": "; ".join(dict.fromkeys(str(s.get("forward_info") or "") for s in signals_list if s.get("forward_info"))),
+        "via_bot": _first_nonempty("via_bot", ""),
+        "inline_buttons": list(dict.fromkeys(b for s in signals_list for b in (s.get("inline_buttons") or [])))[:8],
+        "media_kind": non_text_media or "text",
+        "photo_file_id": _first_nonempty("photo_file_id", ""),
+        "sender_name": _last_nonempty("sender_name", "Unknown"),
+        "sender_username": _last_nonempty("sender_username", None),
+        "sender_bio": _last_nonempty("sender_bio", ""),
+        "is_premium": any(bool(s.get("is_premium")) for s in signals_list),
+    }
+    for s in reversed(signals_list):
+        if "owner_whitelist_keywords" in s:
+            merged["owner_whitelist_keywords"] = s["owner_whitelist_keywords"]
+            break
+    return merged
+
+
 class RelayBotService:
     """Private-chat two-way relay bot backed by shared AdBlockService & Store."""
 
@@ -139,17 +219,24 @@ class RelayBotService:
         owner_user_id: int,
         default_welcome: str = DEFAULT_RELAY_WELCOME,
         legacy_kv_fallback: bool = False,
+        burst_window_sec: float = 0.0,
     ) -> None:
         self.adblock = adblock
         self.relay_tg = relay_tg
         self.owner_user_id = int(owner_user_id)
         self.default_welcome = (default_welcome or DEFAULT_RELAY_WELCOME).strip() or DEFAULT_RELAY_WELCOME
         self.legacy_kv_fallback = bool(legacy_kv_fallback)
+        self.burst_window_sec = max(0.0, min(5.0, float(burst_window_sec)))
         self.bot_info: dict[str, Any] = {}
         self._lock = threading.Lock()
         self._last_relayed_peer_id: int | None = None
         self._last_relayed_at: float = 0.0
         self._seen_cold_msg_ids: dict[int, list[int]] = {}
+        self._burst_lock = threading.Lock()
+        self._burst_stopped = False
+        self._pending_bursts: dict[int, _PendingBurst] = {}
+        self._peer_locks_guard = threading.Lock()
+        self._peer_locks: dict[int, threading.Lock] = {}
 
     def _bot_id(self) -> int:
         return int(self.bot_info.get("id") or 0)
@@ -350,6 +437,102 @@ class RelayBotService:
                     del seen_list[:-_MAX_SEEN_IDS_PER_PEER]
             return already_seen
 
+    def _get_peer_lock(self, peer_id: int) -> threading.Lock:
+        with self._peer_locks_guard:
+            lock = self._peer_locks.get(peer_id)
+            if lock is None:
+                if len(self._peer_locks) >= _MAX_TRACKED_COLD_PEERS:
+                    for cand_id in list(self._peer_locks.keys()):
+                        cand_lock = self._peer_locks[cand_id]
+                        if cand_lock.acquire(blocking=False):
+                            try:
+                                self._peer_locks.pop(cand_id, None)
+                            finally:
+                                cand_lock.release()
+                            break
+                lock = threading.Lock()
+                self._peer_locks[peer_id] = lock
+            return lock
+
+    def cancel_pending_bursts(self) -> None:
+        with self._burst_lock:
+            self._burst_stopped = True
+            pending = list(self._pending_bursts.values())
+            self._pending_bursts.clear()
+        for burst in pending:
+            if burst.timer is not None:
+                burst.timer.cancel()
+
+    def _enqueue_cold_burst(self, peer_id: int, item: _BurstItem) -> None:
+        flush_items: list[_BurstItem] | None = None
+        with self._burst_lock:
+            if self._burst_stopped:
+                return
+            now = time.monotonic()
+            burst = self._pending_bursts.get(peer_id)
+            if burst is None:
+                burst = _PendingBurst(first_at=now, generation=1, items=[item], timer=None)
+                self._pending_bursts[peer_id] = burst
+                delay = self.burst_window_sec
+            else:
+                if burst.timer is not None:
+                    burst.timer.cancel()
+                    burst.timer = None
+                burst.items.append(item)
+                burst.generation += 1
+                deadline = burst.first_at + self.burst_window_sec * _MAX_BURST_WAIT_MULT
+                remaining_cap = max(0.0, deadline - now)
+                delay = 0.0 if len(burst.items) >= _MAX_BURST_MESSAGES else min(self.burst_window_sec, remaining_cap)
+
+            if delay <= 0.005:
+                popped = self._pending_bursts.pop(peer_id, None)
+                flush_items = list(popped.items) if popped else list(burst.items)
+            else:
+                gen = burst.generation
+                timer = threading.Timer(delay, self._on_burst_timer, args=(peer_id, gen))
+                timer.daemon = True
+                burst.timer = timer
+                timer.start()
+
+        if flush_items is not None:
+            threading.Thread(
+                target=self._safe_process_batch,
+                args=(peer_id, flush_items),
+                daemon=True,
+                name=f"rly-burst-{self.owner_user_id}-{peer_id}",
+            ).start()
+
+    def _on_burst_timer(self, peer_id: int, expected_gen: int) -> None:
+        with self._burst_lock:
+            burst = self._pending_bursts.get(peer_id)
+            if burst is None or burst.generation != expected_gen:
+                return
+            self._pending_bursts.pop(peer_id, None)
+        self._safe_process_batch(peer_id, burst.items)
+
+    def _safe_process_batch(self, peer_id: int, items: list[_BurstItem]) -> None:
+        try:
+            self._process_stranger_batch(peer_id, items)
+        except Exception:
+            LOG.exception("Unhandled error processing relay burst for peer %s", peer_id)
+
+    def _forward_batch_to_owner(
+        self,
+        peer_id: int,
+        items: list[_BurstItem],
+        *,
+        profile: dict[str, Any] | None = None,
+        suppress_header: bool = False,
+    ) -> None:
+        for it in items:
+            self._forward_to_owner(
+                peer_id,
+                it.msg_id,
+                msg_sender=it.sender,
+                profile=profile,
+                suppress_header=suppress_header,
+            )
+
     def _handle_stranger_message(
         self,
         msg: dict[str, Any],
@@ -383,82 +566,140 @@ class RelayBotService:
             self._forward_to_owner(peer_id, msg_id, msg_sender=sender, profile=peer["profile"])
             return
 
-        profile = self._get_peer_profile(peer_id, sender)
-        signals = extract_signals(msg, profile)
-        snippet = build_snippet(signals)
-        peer = store.record_incoming_cold_message(
-            self.owner_user_id,
-            peer_id,
-            msg_id,
-            snippet,
-            max_window=self.adblock.cold_start_max_messages + 2,
-            increment_count=not (is_edited and already_seen),
-            track_msg_id=False,
-        )
+        item = _BurstItem(msg=msg, sender=sender, msg_id=msg_id, is_edited=is_edited)
+        if self.burst_window_sec > 0.0 and not is_edited:
+            self._enqueue_cold_burst(peer_id, item)
+            return
+        self._process_stranger_batch(peer_id, [item], _already_seen_first=already_seen)
 
-        owner_keywords = self.adblock._get_user_keywords(self.owner_user_id)
-        if owner_keywords:
-            signals["owner_whitelist_keywords"] = owner_keywords
-        verdict = fast_rule_check(signals, peer["recent_context"][:-1], whitelist_keywords=owner_keywords)
-        if verdict is None:
-            verdict = self._classify_with_fallback(peer_id, signals, peer["recent_context"])
-            if verdict is None:
-                self._forward_to_owner(peer_id, msg_id, msg_sender=sender, profile=profile)
+    def _process_stranger_batch(
+        self,
+        peer_id: int,
+        items: list[_BurstItem],
+        *,
+        _already_seen_first: bool | None = None,
+    ) -> None:
+        if not items:
+            return
+        store = self.adblock.store
+        with self._get_peer_lock(peer_id):
+            peer = store.get_peer(self.owner_user_id, peer_id)
+            if peer["status"] == "blocked":
+                LOG.info("Relay ignored %d message(s) from blacklisted peer %s", len(items), peer_id)
+                return
+            if peer["status"] == "trusted":
+                self._forward_batch_to_owner(peer_id, items, profile=peer["profile"])
+                return
+            if not any(it.is_edited for it in items) and int(peer["incoming_count"]) >= self.adblock.cold_start_max_messages:
+                self._forward_batch_to_owner(peer_id, items, profile=peer["profile"])
                 return
 
-        latest_peer = store.get_peer(self.owner_user_id, peer_id)
-        if latest_peer["status"] == "trusted":
-            LOG.info("Relay skipping verdict for peer %s (owner replied while LLM was running)", peer_id)
-            self._forward_to_owner(peer_id, msg_id, msg_sender=sender, profile=profile)
-            return
+            profile = self._get_peer_profile(peer_id, items[-1].sender)
+            base_context = list(peer["recent_context"])
+            owner_keywords = self.adblock._get_user_keywords(self.owner_user_id)
 
-        if verdict.verdict == "spam" and verdict.confidence >= self.adblock.spam_confidence:
-            auto_banned = False
-            if self.adblock._is_auto_ban_enabled(self.owner_user_id):
-                store.set_peer_status(self.owner_user_id, peer_id, "blocked", "auto_spam_ban")
-                auto_banned = True
-                LOG.info("Relay auto-blacklisted spam peer %s for owner %s", peer_id, self.owner_user_id)
-            content_log = "\n".join(peer["recent_context"]) or snippet
-            entry_id = store.add_recycle_entry(
-                owner_user_id=self.owner_user_id,
-                connection_id=RELAY_CONNECTION_ID,
-                peer_id=peer_id,
-                peer_name=signals["sender_name"],
-                peer_username=signals["sender_username"],
-                peer_bio=signals["sender_bio"],
-                verdict="spam",
-                category=verdict.category,
-                confidence=verdict.confidence,
-                reason=verdict.reason_zh,
-                deleted=True,
-                deleted_msg_ids=[msg_id],
-                content_summary=content_log,
+            extracted: list[tuple[_BurstItem, dict[str, Any], str]] = []
+            for idx, it in enumerate(items):
+                if idx == 0 and _already_seen_first is not None:
+                    already_seen = _already_seen_first
+                else:
+                    already_seen = self._track_cold_msg(peer_id, it.msg_id)
+                sig = extract_signals(it.msg, profile)
+                if owner_keywords:
+                    sig["owner_whitelist_keywords"] = owner_keywords
+                snippet = build_snippet(sig)
+                peer = store.record_incoming_cold_message(
+                    self.owner_user_id,
+                    peer_id,
+                    it.msg_id,
+                    snippet,
+                    max_window=self.adblock.cold_start_max_messages + 2,
+                    increment_count=not (it.is_edited and already_seen),
+                    track_msg_id=False,
+                )
+                extracted.append((it, sig, snippet))
+
+            item_verdicts: list[Verdict | None] = []
+            for idx, (_it, sig, _snippet) in enumerate(extracted):
+                prior_ctx = (base_context + [s for _, _, s in extracted[:idx]])[
+                    -(self.adblock.cold_start_max_messages + 2) :
+                ]
+                item_verdicts.append(fast_rule_check(sig, prior_ctx, whitelist_keywords=owner_keywords))
+
+            signals_list = [sig for _it, sig, _snippet in extracted]
+            merged_signals = _merge_burst_signals(signals_list)
+
+            spam_fast = next(
+                (v for v in item_verdicts if v is not None and v.verdict == "spam" and v.confidence >= self.adblock.spam_confidence),
+                None,
             )
-            self._notify_recycle_card(entry_id, verdict, signals, content_log, peer_id, auto_banned=auto_banned)
-            return
+            if spam_fast is not None:
+                verdict: Verdict | None = spam_fast
+            elif all(v is not None and v.verdict == "ham" for v in item_verdicts):
+                verdict = item_verdicts[-1]
+            else:
+                verdict = self._classify_with_fallback(peer_id, merged_signals, peer["recent_context"])
 
-        if verdict.verdict in ("spam", "suspicious") and verdict.confidence >= self.adblock.suspicious_confidence:
-            content_log = "\n".join(peer["recent_context"]) or snippet
-            entry_id = store.add_recycle_entry(
-                owner_user_id=self.owner_user_id,
-                connection_id=RELAY_CONNECTION_ID,
-                peer_id=peer_id,
-                peer_name=signals["sender_name"],
-                peer_username=signals["sender_username"],
-                peer_bio=signals["sender_bio"],
-                verdict="suspicious",
-                category=verdict.category,
-                confidence=verdict.confidence,
-                reason=verdict.reason_zh,
-                deleted=False,
-                deleted_msg_ids=[msg_id],
-                content_summary=content_log,
-            )
-            self._forward_to_owner(peer_id, msg_id, msg_sender=sender, profile=profile, suppress_header=True)
-            self._notify_suspicious_card(entry_id, verdict, signals, content_log, peer_id, msg_id)
-            return
+            latest_peer = store.get_peer(self.owner_user_id, peer_id)
+            if latest_peer["status"] == "blocked":
+                LOG.info("Relay dropping %d message(s) for peer %s (blacklisted while LLM was running)", len(items), peer_id)
+                return
+            if latest_peer["status"] == "trusted":
+                LOG.info("Relay skipping verdict for peer %s (owner replied while LLM was running)", peer_id)
+                self._forward_batch_to_owner(peer_id, items, profile=profile)
+                return
+            if verdict is None:
+                self._forward_batch_to_owner(peer_id, items, profile=profile)
+                return
 
-        self._forward_to_owner(peer_id, msg_id, msg_sender=sender, profile=profile)
+            deleted_ids = [it.msg_id for it in items if it.msg_id]
+            content_log = "\n".join(peer["recent_context"]) or extracted[-1][2]
+
+            if verdict.verdict == "spam" and verdict.confidence >= self.adblock.spam_confidence:
+                auto_banned = False
+                if self.adblock._is_auto_ban_enabled(self.owner_user_id):
+                    store.set_peer_status(self.owner_user_id, peer_id, "blocked", "auto_spam_ban")
+                    auto_banned = True
+                    LOG.info("Relay auto-blacklisted spam peer %s for owner %s", peer_id, self.owner_user_id)
+                entry_id = store.add_recycle_entry(
+                    owner_user_id=self.owner_user_id,
+                    connection_id=RELAY_CONNECTION_ID,
+                    peer_id=peer_id,
+                    peer_name=merged_signals["sender_name"],
+                    peer_username=merged_signals["sender_username"],
+                    peer_bio=merged_signals["sender_bio"],
+                    verdict="spam",
+                    category=verdict.category,
+                    confidence=verdict.confidence,
+                    reason=verdict.reason_zh,
+                    deleted=True,
+                    deleted_msg_ids=deleted_ids,
+                    content_summary=content_log,
+                )
+                self._notify_recycle_card(entry_id, verdict, merged_signals, content_log, peer_id, auto_banned=auto_banned)
+                return
+
+            if verdict.verdict in ("spam", "suspicious") and verdict.confidence >= self.adblock.suspicious_confidence:
+                entry_id = store.add_recycle_entry(
+                    owner_user_id=self.owner_user_id,
+                    connection_id=RELAY_CONNECTION_ID,
+                    peer_id=peer_id,
+                    peer_name=merged_signals["sender_name"],
+                    peer_username=merged_signals["sender_username"],
+                    peer_bio=merged_signals["sender_bio"],
+                    verdict="suspicious",
+                    category=verdict.category,
+                    confidence=verdict.confidence,
+                    reason=verdict.reason_zh,
+                    deleted=False,
+                    deleted_msg_ids=deleted_ids,
+                    content_summary=content_log,
+                )
+                self._forward_batch_to_owner(peer_id, items, profile=profile, suppress_header=True)
+                self._notify_suspicious_card(entry_id, verdict, merged_signals, content_log, peer_id, items[-1].msg_id)
+                return
+
+            self._forward_batch_to_owner(peer_id, items, profile=profile)
 
     def _classify_with_fallback(
         self,
@@ -642,7 +883,7 @@ class RelayBotService:
         hidden_note = "\n🔒 对方开启了转发隐私，请<b>回复此消息或上方转发</b>回信。" if is_hidden_forward else ""
         bio = str(prof.get("bio") or "").strip()
         bio_line = f"\n🪪 <b>简介</b>：{html.escape(bio[:120])}" if bio else ""
-        text = f"💬 <b>来自</b> {peer_link} [<code>{peer_id}</code>]{status_note}{bio_line}{hidden_note}"
+        text = f"💬 <b>来自</b> {peer_link}{status_note}{bio_line}{hidden_note}"
         markup = {"inline_keyboard": [self._header_action_buttons(peer_id, status)]}
         sent = self._safe_send(self.owner_user_id, text, reply_markup=markup, disable_notification=True)
         card_mid = int((sent or {}).get("message_id") or 0)
@@ -878,14 +1119,14 @@ class RelayBotService:
             store.set_peer_status(self.owner_user_id, target_id, "blocked", "cmd_ban")
             self._safe_send(
                 self.owner_user_id,
-                f"🚫 已将 {link} [<code>{target_id}</code>] 加入共享黑名单，后续消息将静默拦截。",
+                f"🚫 已将 {link} 加入共享黑名单，后续消息将静默拦截。",
                 disable_notification=False,
             )
         else:
             store.set_peer_status(self.owner_user_id, target_id, "trusted", "cmd_allow")
             self._safe_send(
                 self.owner_user_id,
-                f"✅ 已将 {link} [<code>{target_id}</code>] 加入共享白名单。",
+                f"✅ 已将 {link} 加入共享白名单。",
                 disable_notification=False,
             )
 
@@ -971,7 +1212,7 @@ class RelayBotService:
                 status_label = "↩️ 已恢复默认审查"
                 toast = "已恢复默认"
 
-            card_text = f"💬 <b>来自</b> {peer_link} [<code>{peer_id}</code>] | {status_label}"
+            card_text = f"💬 <b>来自</b> {peer_link} | {status_label}"
             markup = {"inline_keyboard": [self._header_action_buttons(peer_id, new_status)]}
             self._safe_edit(chat_id, message_id, card_text, reply_markup=markup)
             self.relay_tg.answer_callback_query(cb_id, toast)
@@ -999,27 +1240,29 @@ class RelayBotService:
             store.set_peer_status(self.owner_user_id, peer_id, "trusted", "manual_allow")
             resend_note = ""
             if entry["deleted"] and entry["deleted_msg_ids"]:
-                target_mid = int(entry["deleted_msg_ids"][-1])
-                try:
-                    fwd = self.relay_tg.forward_message(
-                        self.owner_user_id,
-                        peer_id,
-                        target_mid,
-                        disable_notification=False,
-                    )
-                    fwd_mid = int((fwd or {}).get("message_id") or 0)
-                    if fwd_mid:
-                        store.save_relay_mapping(
-                            fwd_mid,
+                forwarded_any = False
+                for raw_mid in entry["deleted_msg_ids"]:
+                    target_mid = int(raw_mid)
+                    try:
+                        fwd = self.relay_tg.forward_message(
+                            self.owner_user_id,
                             peer_id,
                             target_mid,
-                            owner_user_id=self.owner_user_id,
-                            bot_id=self._bot_id(),
+                            disable_notification=False,
                         )
-                    resend_note = "并已补发原消息给你，"
-                except Exception as exc:
-                    LOG.warning("Relay resend after allow failed for peer %s: %s", peer_id, exc)
-                    resend_note = "（原消息补发失败，但"
+                        fwd_mid = int((fwd or {}).get("message_id") or 0)
+                        if fwd_mid:
+                            store.save_relay_mapping(
+                                fwd_mid,
+                                peer_id,
+                                target_mid,
+                                owner_user_id=self.owner_user_id,
+                                bot_id=self._bot_id(),
+                            )
+                        forwarded_any = True
+                    except Exception as exc:
+                        LOG.warning("Relay resend after allow failed for peer %s msg %s: %s", peer_id, target_mid, exc)
+                resend_note = "并已补发原消息给你，" if forwarded_any else "（原消息补发失败，但"
             if resend_note.startswith("（"):
                 note = f"✅ 已将 {peer_link} 加入共享白名单{resend_note}后续消息将正常转发）。"
             else:
@@ -1134,32 +1377,35 @@ def run_relay_loop(
     offset: int | None = int(saved_offset) if saved_offset else None
 
     with ThreadPoolExecutor(max_workers=2, thread_name_prefix=f"rly-{relay_service.owner_user_id}") as pool:
-        while not stop_check():
-            try:
-                updates = relay_tg.get_updates(
-                    offset=offset,
-                    timeout=poll_timeout,
-                    allowed_updates=["message", "edited_message", "callback_query"],
-                )
-                for upd in updates:
-                    if stop_check():
+        try:
+            while not stop_check():
+                try:
+                    updates = relay_tg.get_updates(
+                        offset=offset,
+                        timeout=poll_timeout,
+                        allowed_updates=["message", "edited_message", "callback_query"],
+                    )
+                    for upd in updates:
+                        if stop_check():
+                            break
+                        offset = int(upd["update_id"]) + 1
+                        store.set_kv(offset_key, str(offset))
+                        pool.submit(_safe_relay_dispatch, relay_service, upd)
+                except TelegramAPIError as exc:
+                    if exc.code in (401, 404):
+                        LOG.error("Relay bot token rejected during polling (%s); stopping relay loop", exc)
                         break
-                    offset = int(upd["update_id"]) + 1
-                    store.set_kv(offset_key, str(offset))
-                    pool.submit(_safe_relay_dispatch, relay_service, upd)
-            except TelegramAPIError as exc:
-                if exc.code in (401, 404):
-                    LOG.error("Relay bot token rejected during polling (%s); stopping relay loop", exc)
-                    break
-                if exc.code == 409:
-                    LOG.warning("409 Conflict on relay getUpdates (old webhook/instance active?); backing off 5s")
-                    _sleep_interruptibly(5.0, stop_check, time.sleep)
-                else:
-                    LOG.warning("Relay Telegram API error: %s", exc)
+                    if exc.code == 409:
+                        LOG.warning("409 Conflict on relay getUpdates (old webhook/instance active?); backing off 5s")
+                        _sleep_interruptibly(5.0, stop_check, time.sleep)
+                    else:
+                        LOG.warning("Relay Telegram API error: %s", exc)
+                        _sleep_interruptibly(3.0, stop_check, time.sleep)
+                except Exception as exc:
+                    LOG.warning("Relay polling error: %s", exc)
                     _sleep_interruptibly(3.0, stop_check, time.sleep)
-            except Exception as exc:
-                LOG.warning("Relay polling error: %s", exc)
-                _sleep_interruptibly(3.0, stop_check, time.sleep)
+        finally:
+            relay_service.cancel_pending_bursts()
 
     LOG.info("Relay loop stopped cleanly.")
 
@@ -1185,6 +1431,7 @@ class RelayManager:
         *,
         client_factory: Callable[[str], Any] | None = None,
         poll_timeout: int = 10,
+        burst_window_sec: float = DEFAULT_RELAY_BURST_WINDOW_SEC,
     ) -> None:
         if client_factory is None:
             from tg_api import TelegramClient
@@ -1193,6 +1440,7 @@ class RelayManager:
         self.adblock = adblock
         self.client_factory = client_factory
         self.poll_timeout = max(1, int(poll_timeout))
+        self.burst_window_sec = max(0.0, min(5.0, float(burst_window_sec)))
         self._global_stop = threading.Event()
         self._lock = threading.Lock()
         self._entries: dict[int, _ManagedRelay] = {}
@@ -1285,6 +1533,7 @@ class RelayManager:
                 owner_user_id=cfg.owner_user_id,
                 default_welcome=cfg.default_welcome,
                 legacy_kv_fallback=cfg.legacy_kv_fallback,
+                burst_window_sec=self.burst_window_sec,
             )
             if preverified_me:
                 relay_service.bot_info = dict(preverified_me)
