@@ -127,6 +127,18 @@ class Store:
                 CREATE INDEX IF NOT EXISTS idx_relay_messages_created_at
                     ON relay_messages(created_at);
 
+                CREATE TABLE IF NOT EXISTS relay_recent_peers (
+                    bot_id INTEGER NOT NULL DEFAULT 0,
+                    owner_user_id INTEGER NOT NULL DEFAULT 0,
+                    peer_id INTEGER NOT NULL,
+                    last_msg_id INTEGER NOT NULL DEFAULT 0,
+                    last_preview TEXT NOT NULL DEFAULT '',
+                    last_msg_at INTEGER NOT NULL,
+                    PRIMARY KEY (bot_id, owner_user_id, peer_id)
+                );
+                CREATE INDEX IF NOT EXISTS idx_relay_recent_peers_order
+                    ON relay_recent_peers(bot_id, owner_user_id, last_msg_at DESC);
+
                 CREATE TABLE IF NOT EXISTS user_relay_bots (
                     bot_id INTEGER PRIMARY KEY,
                     owner_user_id INTEGER NOT NULL,
@@ -769,6 +781,156 @@ class Store:
                 "peer_msg_id": int(row["peer_msg_id"]),
                 "created_at": int(row["created_at"]),
             }
+
+    def upsert_relay_recent_peer(
+        self,
+        peer_id: int,
+        *,
+        owner_user_id: int,
+        bot_id: int = 0,
+        last_msg_id: int = 0,
+        last_preview: str = "",
+        last_msg_at: int | None = None,
+        max_rows_per_bot: int = 200,
+    ) -> None:
+        ts = int(time.time()) if last_msg_at is None else int(last_msg_at)
+        clean_preview = " ".join(str(last_preview or "").split()).strip()[:240]
+        bid = int(bot_id)
+        oid = int(owner_user_id)
+        pid = int(peer_id)
+        mid = int(last_msg_id or 0)
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO relay_recent_peers(
+                    bot_id, owner_user_id, peer_id, last_msg_id, last_preview, last_msg_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(bot_id, owner_user_id, peer_id) DO UPDATE SET
+                    last_msg_id=CASE
+                        WHEN excluded.last_msg_id > 0 THEN excluded.last_msg_id
+                        ELSE relay_recent_peers.last_msg_id
+                    END,
+                    last_preview=CASE
+                        WHEN excluded.last_preview != '' THEN excluded.last_preview
+                        ELSE relay_recent_peers.last_preview
+                    END,
+                    last_msg_at=MAX(relay_recent_peers.last_msg_at, excluded.last_msg_at)
+                """,
+                (bid, oid, pid, mid, clean_preview, ts),
+            )
+            row = self._conn.execute(
+                "SELECT COUNT(*) AS cnt FROM relay_recent_peers WHERE bot_id=? AND owner_user_id=?",
+                (bid, oid),
+            ).fetchone()
+            if row and int(row["cnt"]) > max_rows_per_bot:
+                self._conn.execute(
+                    """
+                    DELETE FROM relay_recent_peers
+                    WHERE bot_id=? AND owner_user_id=?
+                      AND peer_id NOT IN (
+                        SELECT peer_id FROM relay_recent_peers
+                        WHERE bot_id=? AND owner_user_id=?
+                        ORDER BY last_msg_at DESC, last_msg_id DESC, peer_id DESC
+                        LIMIT ?
+                    )
+                    """,
+                    (bid, oid, bid, oid, max_rows_per_bot),
+                )
+
+    def list_relay_recent_peers(
+        self,
+        *,
+        owner_user_id: int,
+        bot_id: int = 0,
+        limit: int = 10,
+        offset: int = 0,
+        include_blocked: bool = False,
+    ) -> tuple[list[dict[str, Any]], int]:
+        bid = int(bot_id)
+        oid = int(owner_user_id)
+        lim = max(1, int(limit))
+        off = max(0, int(offset))
+        status_filter_and = "" if include_blocked else "AND COALESCE(ps.status, 'unknown') != 'blocked'"
+        cte = f"""
+            WITH combined AS (
+                SELECT peer_id, last_msg_id, last_preview, last_msg_at, 0 AS from_backfill
+                FROM relay_recent_peers
+                WHERE bot_id=? AND owner_user_id=?
+                UNION ALL
+                SELECT
+                    rm.peer_id,
+                    MAX(rm.peer_msg_id) AS last_msg_id,
+                    '' AS last_preview,
+                    MAX(rm.created_at) AS last_msg_at,
+                    1 AS from_backfill
+                FROM relay_messages rm
+                WHERE rm.bot_id=? AND rm.owner_user_id=?
+                  AND rm.peer_id NOT IN (
+                      SELECT peer_id FROM relay_recent_peers WHERE bot_id=? AND owner_user_id=?
+                  )
+                GROUP BY rm.peer_id
+            ),
+            filtered AS (
+                SELECT
+                    c.peer_id,
+                    c.last_msg_id,
+                    c.last_preview,
+                    c.last_msg_at,
+                    COALESCE(ps.status, 'unknown') AS status,
+                    ps.profile_json,
+                    ps.recent_context_json
+                FROM combined c
+                LEFT JOIN peer_states ps
+                    ON ps.owner_user_id=? AND ps.peer_id=c.peer_id
+                WHERE (
+                    c.from_backfill = 0
+                    OR COALESCE(ps.status, 'unknown') = 'trusted'
+                    OR NOT EXISTS (
+                        SELECT 1 FROM recycle_bin rb WHERE rb.owner_user_id=? AND rb.peer_id=c.peer_id
+                    )
+                )
+                {status_filter_and}
+            )
+        """
+        params_cte = (bid, oid, bid, oid, bid, oid, oid, oid)
+        with self._lock:
+            total = int(
+                self._conn.execute(cte + " SELECT COUNT(*) FROM filtered", params_cte).fetchone()[0]
+            )
+            rows = self._conn.execute(
+                cte + " SELECT * FROM filtered ORDER BY last_msg_at DESC, last_msg_id DESC, peer_id DESC LIMIT ? OFFSET ?",
+                params_cte + (lim, off),
+            ).fetchall()
+            items: list[dict[str, Any]] = []
+            for r in rows:
+                preview = str(r["last_preview"] or "").strip()
+                if not preview and r["recent_context_json"]:
+                    try:
+                        ctx = json.loads(r["recent_context_json"] or "[]")
+                        for entry in reversed(ctx):
+                            s = " ".join(str(entry or "").split()).strip()
+                            if s:
+                                preview = s[:240]
+                                break
+                    except Exception:
+                        pass
+                prof = None
+                if r["profile_json"]:
+                    try:
+                        prof = json.loads(r["profile_json"])
+                    except Exception:
+                        prof = None
+                items.append(
+                    {
+                        "peer_id": int(r["peer_id"]),
+                        "last_msg_id": int(r["last_msg_id"] or 0),
+                        "last_preview": preview,
+                        "last_msg_at": int(r["last_msg_at"] or 0),
+                        "status": str(r["status"] or "unknown"),
+                        "profile": prof,
+                    }
+                )
+            return items, total
 
     def upsert_user_relay_bot(
         self,

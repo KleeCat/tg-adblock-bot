@@ -4220,6 +4220,212 @@ class RelayBotTests(unittest.TestCase):
         self.assertEqual([c["chat_id"] for c in bot1_tg.copied_messages], [93001])
         self.assertEqual([c["chat_id"] for c in bot2_tg.copied_messages], [93002])
 
+    def test_chats_command_lists_recent_peers_with_latest_message_and_switches_target(self) -> None:
+        from relay import RELAY_OWNER_COMMANDS
+
+        self.assertEqual(RELAY_OWNER_COMMANDS[0]["command"], "chats")
+
+        # Empty state before any incoming non-ad message
+        self.relay.handle_message(
+            {"message_id": 8500, "chat": {"id": 10001, "type": "private"}, "from": {"id": 10001}, "text": "/chats"}
+        )
+        empty_card = self.relay_tg.sent_messages[-1]
+        self.assertIn("暂无近期非广告聊天记录", empty_card["text"])
+
+        self.clf.verdict = Verdict("ham", 0.05, "normal", "正常对话", used_llm=True)
+        # 1. Text message from Alice
+        self.relay.handle_message(
+            {
+                "message_id": 8501,
+                "chat": {"id": 94001, "type": "private"},
+                "from": {"id": 94001, "first_name": "Alice"},
+                "text": "窝喜欢你喵喵",
+            }
+        )
+        # 2. Sticker with emoji from Bob
+        self.relay.handle_message(
+            {
+                "message_id": 8502,
+                "chat": {"id": 94002, "type": "private"},
+                "from": {"id": 94002, "first_name": "Bob"},
+                "sticker": {"file_id": "st_bob", "file_size": 1024, "emoji": "🐱"},
+            }
+        )
+        # 3. Photo with caption from Carol (newest)
+        self.relay.handle_message(
+            {
+                "message_id": 8503,
+                "chat": {"id": 94003, "type": "private"},
+                "from": {"id": 94003, "first_name": "Carol"},
+                "photo": [{"file_id": "ph_carol", "file_size": 5000}],
+                "caption": "发票截图请查收",
+            }
+        )
+
+        # /chats lists newest-first with preview text in both body and button labels
+        self.relay.handle_message(
+            {"message_id": 8510, "chat": {"id": 10001, "type": "private"}, "from": {"id": 10001}, "text": "/chats"}
+        )
+        chats_card = self.relay_tg.sent_messages[-1]
+        card_text = chats_card["text"]
+        self.assertIn("共 3 人", card_text)
+        pos_carol = card_text.index("94003")
+        pos_bob = card_text.index("94002")
+        pos_alice = card_text.index("94001")
+        self.assertLess(pos_carol, pos_bob)
+        self.assertLess(pos_bob, pos_alice)
+        self.assertIn("[图片] 发票截图请查收", card_text)
+        self.assertIn("[贴纸 🐱]", card_text)
+        self.assertIn("窝喜欢你喵喵", card_text)
+
+        flat_btns = [b for row in chats_card["reply_markup"]["inline_keyboard"] for b in row]
+        pick_btns = [b for b in flat_btns if b["callback_data"].startswith("rly_pick:")]
+        self.assertEqual([b["callback_data"] for b in pick_btns], ["rly_pick:94003:0", "rly_pick:94002:0", "rly_pick:94001:0"])
+        self.assertTrue(pick_btns[0]["text"].startswith("🎯 "))
+        self.assertIn("发票截图", pick_btns[0]["text"])
+        self.assertTrue(pick_btns[1]["text"].startswith("👤 "))
+        self.assertIn("[贴纸 🐱]", pick_btns[1]["text"])
+        self.assertIn("窝喜欢你喵喵", pick_btns[2]["text"])
+
+        # /recent alias works as well
+        self.relay.handle_message(
+            {"message_id": 8511, "chat": {"id": 10001, "type": "private"}, "from": {"id": 10001}, "text": "/recent"}
+        )
+        self.assertIn("最近聊天对象", self.relay_tg.sent_messages[-1]["text"])
+
+        # Tap rly_pick for Alice (94001) -> edits card & switches direct reply target
+        self.relay.handle_callback_query(
+            {
+                "id": "cb_pick_alice",
+                "from": {"id": 10001},
+                "data": "rly_pick:94001:0",
+                "message": {"chat": {"id": 10001}, "message_id": chats_card["message_id"]},
+            }
+        )
+        edited = self.relay_tg.edited_messages[-1]
+        self.assertEqual(self.relay._get_active_peer_id(), 94001)
+        edited_picks = [
+            b for row in edited["reply_markup"]["inline_keyboard"] for b in row if b["callback_data"].startswith("rly_pick:")
+        ]
+        self.assertTrue(edited_picks[0]["text"].startswith("👤 "))
+        self.assertTrue(edited_picks[2]["text"].startswith("🎯 "))
+        self.assertIn("已切换直发对象", self.relay_tg.callback_answers[-1][1])
+
+        # Subsequent direct owner message routes to Alice
+        self.relay.handle_message(
+            {"message_id": 8512, "chat": {"id": 10001, "type": "private"}, "from": {"id": 10001}, "text": "收到，马上看"}
+        )
+        self.assertEqual(self.relay_tg.copied_messages[-1]["chat_id"], 94001)
+
+        # Tap rly_clear -> clears active target and removes clear button
+        self.relay.handle_callback_query(
+            {
+                "id": "cb_rly_clear",
+                "from": {"id": 10001},
+                "data": "rly_clear:0",
+                "message": {"chat": {"id": 10001}, "message_id": chats_card["message_id"]},
+            }
+        )
+        self.assertIsNone(self.relay._get_active_peer_id())
+        cleared_card = self.relay_tg.edited_messages[-1]
+        self.assertIn("当前直发</b>：无", cleared_card["text"])
+        cleared_cbs = [b["callback_data"] for row in cleared_card["reply_markup"]["inline_keyboard"] for b in row]
+        self.assertNotIn("rly_clear:0", cleared_cbs)
+
+    def test_chats_excludes_spam_suspicious_blocked_and_supports_pagination_and_backfill(self) -> None:
+        # 1. Ham enters /chats; spam & suspicious do NOT enter /chats
+        self.clf.verdict = Verdict("ham", 0.05, "normal", "正常", used_llm=True)
+        self.relay.handle_message(
+            {"message_id": 8601, "chat": {"id": 94101, "type": "private"}, "from": {"id": 94101, "first_name": "Clean"}, "text": "正常聊天A"}
+        )
+        self.clf.verdict = Verdict("spam", 0.96, "promo_ad", "推广", used_llm=True)
+        self.relay.handle_message(
+            {"message_id": 8602, "chat": {"id": 94102, "type": "private"}, "from": {"id": 94102, "first_name": "Spam"}, "text": "广告推广 @spam"}
+        )
+        self.clf.verdict = Verdict("suspicious", 0.68, "pig_butchering_bait", "可疑", used_llm=True)
+        self.relay.handle_message(
+            {"message_id": 8603, "chat": {"id": 94103, "type": "private"}, "from": {"id": 94103, "first_name": "Suspect"}, "text": "认识一下吗"}
+        )
+
+        self.relay.handle_message(
+            {"message_id": 8604, "chat": {"id": 10001, "type": "private"}, "from": {"id": 10001}, "text": "/chats"}
+        )
+        c1_text = self.relay_tg.sent_messages[-1]["text"]
+        self.assertIn("94101", c1_text)
+        self.assertNotIn("94102", c1_text)
+        self.assertNotIn("94103", c1_text)
+
+        # Banning 94101 removes it from /chats and blocks stale rly_pick
+        self.store.set_peer_status(10001, 94101, "blocked", "manual_ban")
+        self.relay.handle_callback_query(
+            {
+                "id": "cb_pick_blocked",
+                "from": {"id": 10001},
+                "data": "rly_pick:94101:0",
+                "message": {"chat": {"id": 10001}, "message_id": self.relay_tg.sent_messages[-1]["message_id"]},
+            }
+        )
+        self.assertIn("已被拉黑", self.relay_tg.callback_answers[-1][1])
+        self.assertNotEqual(self.relay._get_active_peer_id(), 94101)
+        self.assertNotIn("94101", self.relay_tg.edited_messages[-1]["text"])
+
+        # 2. Pre-upgrade backfill from relay_messages + peer_states.recent_context
+        bid = self.relay._bot_id()
+        self.store.save_relay_mapping(7701, 94104, 8605, owner_user_id=10001, bot_id=bid)
+        self.store.record_incoming_cold_message(10001, 94104, 8605, "历史遗留最后一句")
+        self.relay.handle_message(
+            {"message_id": 8606, "chat": {"id": 10001, "type": "private"}, "from": {"id": 10001}, "text": "/chats"}
+        )
+        backfill_text = self.relay_tg.sent_messages[-1]["text"]
+        self.assertIn("94104", backfill_text)
+        self.assertIn("历史遗留最后一句", backfill_text)
+
+        # 3. 10 more non-ad peers -> triggers pagination (11 total: page 0 has 8 items, page 1 has 3 items)
+        self.clf.verdict = Verdict("ham", 0.05, "normal", "正常", used_llm=True)
+        for i in range(10):
+            pid = 94200 + i
+            self.relay.handle_message(
+                {
+                    "message_id": 8700 + i,
+                    "chat": {"id": pid, "type": "private"},
+                    "from": {"id": pid, "first_name": f"P{i}"},
+                    "text": f"测试消息-{i}",
+                }
+            )
+
+        self.relay.handle_message(
+            {"message_id": 8720, "chat": {"id": 10001, "type": "private"}, "from": {"id": 10001}, "text": "/chats"}
+        )
+        page0_card = self.relay_tg.sent_messages[-1]
+        self.assertIn("共 11 人，第 1/2 页", page0_card["text"])
+        p0_cbs = [b["callback_data"] for row in page0_card["reply_markup"]["inline_keyboard"] for b in row]
+        self.assertEqual(sum(1 for cb in p0_cbs if cb.startswith("rly_pick:")), 8)
+        self.assertIn("rly_chats:1", p0_cbs)
+        self.assertNotIn("rly_chats:0", [b["callback_data"] for row in page0_card["reply_markup"]["inline_keyboard"] for b in row if b["text"] == "⬅️ 上一页"])
+
+        self.relay.handle_callback_query(
+            {
+                "id": "cb_page1",
+                "from": {"id": 10001},
+                "data": "rly_chats:1",
+                "message": {"chat": {"id": 10001}, "message_id": page0_card["message_id"]},
+            }
+        )
+        page1_card = self.relay_tg.edited_messages[-1]
+        self.assertIn("第 2/2 页", page1_card["text"])
+        p1_cbs = [b["callback_data"] for row in page1_card["reply_markup"]["inline_keyboard"] for b in row]
+        self.assertEqual(sum(1 for cb in p1_cbs if cb.startswith("rly_pick:")), 3)
+        self.assertIn("rly_chats:0", p1_cbs)
+
+        # 4. Multi-bot isolation for /chats
+        other_tg = FakeRelayTG(username="other_chats_bot", bot_id=999299)
+        other_relay = RelayBotService(self.svc, other_tg, owner_user_id=10001)
+        other_relay.bot_info = other_tg.get_me()
+        other_relay.handle_message(
+            {"message_id": 8801, "chat": {"id": 10001, "type": "private"}, "from": {"id": 10001}, "text": "/chats"}
+        )
+        self.assertIn("暂无近期非广告聊天记录", other_tg.sent_messages[-1]["text"])
+
 
 if __name__ == "__main__":
     unittest.main()

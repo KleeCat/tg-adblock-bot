@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 import html
 import logging
 import re
@@ -36,13 +37,16 @@ _MAX_BURST_MESSAGES = 6
 _MAX_BURST_WAIT_MULT = 2.5
 _MAX_TRACKED_COLD_PEERS = 500
 _MAX_SEEN_IDS_PER_PEER = 20
+_CHATS_PAGE_SIZE = 8
+_TZ_UTC8 = timezone(timedelta(hours=8))
 
 RELAY_OWNER_COMMANDS: list[dict[str, str]] = [
+    {"command": "chats", "description": "选择最近聊天的人并查看最新消息"},
     {"command": "status", "description": "查看双向传话与广告拦截状态"},
+    {"command": "clear", "description": "取消当前默认直发对象"},
     {"command": "setwelcome", "description": "查看或修改陌生人 /start 欢迎语"},
     {"command": "ban", "description": "拉黑当前回复对象或指定用户 ID"},
     {"command": "allow", "description": "将当前回复对象或指定用户 ID 加入白名单"},
-    {"command": "clear", "description": "取消当前默认直发对象"},
 ]
 
 _TG_USER_LINK_RE = re.compile(r'<a href="tg://user\?id=-?\d+">(.*?)</a>')
@@ -130,6 +134,75 @@ def load_relay_configs_from_env(
 
 def _strip_tg_links(text: str) -> str:
     return _TG_USER_LINK_RE.sub(r"\1", text)
+
+
+def _truncate_text(text: str, max_chars: int) -> str:
+    collapsed = " ".join(str(text or "").split()).strip()
+    if len(collapsed) <= max_chars:
+        return collapsed
+    return collapsed[: max(1, max_chars - 1)] + "…"
+
+
+def _build_relay_preview(msg: dict[str, Any]) -> str:
+    text = str(msg.get("text") or "").strip()
+    if text:
+        return _truncate_text(text, 200)
+    caption = str(msg.get("caption") or "").strip()
+    sticker = msg.get("sticker")
+    if isinstance(sticker, dict):
+        emoji = str(sticker.get("emoji") or "").strip()
+        return f"[贴纸 {emoji}]" if emoji else "[贴纸]"
+    for field, label in (
+        ("photo", "图片"),
+        ("video", "视频"),
+        ("animation", "动图"),
+        ("paid_media", "付费媒体"),
+    ):
+        if msg.get(field):
+            return _truncate_text(f"[{label}] {caption}" if caption else f"[{label}]", 200)
+    if msg.get("voice"):
+        return "[语音]"
+    if msg.get("video_note"):
+        return "[视频消息]"
+    audio = msg.get("audio")
+    if isinstance(audio, dict):
+        title = str(audio.get("title") or caption).strip()
+        return _truncate_text(f"[音频] {title}" if title else "[音频]", 200)
+    document = msg.get("document")
+    if isinstance(document, dict):
+        fname = str(document.get("file_name") or caption).strip()
+        return _truncate_text(f"[文件] {fname}" if fname else "[文件]", 200)
+    if msg.get("contact"):
+        return "[联系人名片]"
+    if msg.get("location") or msg.get("venue"):
+        return "[位置]"
+    poll = msg.get("poll")
+    if isinstance(poll, dict):
+        q = str(poll.get("question") or "").strip()
+        return _truncate_text(f"[投票] {q}" if q else "[投票]", 200)
+    dice = msg.get("dice")
+    if isinstance(dice, dict):
+        emoji = str(dice.get("emoji") or "").strip()
+        return f"[表情 {emoji}]" if emoji else "[表情]"
+    if caption:
+        return _truncate_text(caption, 200)
+    return "[消息]"
+
+
+def _format_relative_time(ts: int, now: int | None = None) -> str:
+    if ts <= 0:
+        return "历史"
+    cur = int(time.time()) if now is None else int(now)
+    diff = max(0, cur - int(ts))
+    if diff < 60:
+        return "刚刚"
+    if diff < 3600:
+        return f"{diff // 60}分钟前"
+    if diff < 86400:
+        return f"{diff // 3600}小时前"
+    if diff < 30 * 86400:
+        return f"{diff // 86400}天前"
+    return datetime.fromtimestamp(int(ts), _TZ_UTC8).strftime("%m-%d")
 
 
 @dataclass
@@ -566,6 +639,7 @@ class RelayBotService:
                 profile=profile,
                 suppress_header=suppress_header,
                 set_active_peer=set_active_peer,
+                preview=_build_relay_preview(it.msg),
             )
 
     def _handle_stranger_message(
@@ -593,12 +667,24 @@ class RelayBotService:
             LOG.info("Relay ignored message %s from blacklisted peer %s", msg_id, peer_id)
             return
         if peer["status"] == "trusted":
-            self._forward_to_owner(peer_id, msg_id, msg_sender=sender, profile=peer["profile"])
+            self._forward_to_owner(
+                peer_id,
+                msg_id,
+                msg_sender=sender,
+                profile=peer["profile"],
+                preview=_build_relay_preview(msg),
+            )
             return
 
         already_seen = self._track_cold_msg(peer_id, msg_id)
         if not (is_edited and already_seen) and int(peer["incoming_count"]) >= self.adblock.cold_start_max_messages:
-            self._forward_to_owner(peer_id, msg_id, msg_sender=sender, profile=peer["profile"])
+            self._forward_to_owner(
+                peer_id,
+                msg_id,
+                msg_sender=sender,
+                profile=peer["profile"],
+                preview=_build_relay_preview(msg),
+            )
             return
 
         item = _BurstItem(msg=msg, sender=sender, msg_id=msg_id, is_edited=is_edited)
@@ -858,6 +944,7 @@ class RelayBotService:
         profile: dict[str, Any] | None = None,
         suppress_header: bool = False,
         set_active_peer: bool = True,
+        preview: str = "",
     ) -> dict[str, Any] | None:
         if not msg_id:
             return None
@@ -904,6 +991,15 @@ class RelayBotService:
             )
             self._last_relayed_peer_id = peer_id
             self._last_relayed_at = now_mono
+
+        if set_active_peer:
+            self.adblock.store.upsert_relay_recent_peer(
+                peer_id,
+                owner_user_id=self.owner_user_id,
+                bot_id=self._bot_id(),
+                last_msg_id=msg_id,
+                last_preview=preview,
+            )
 
         if need_header and not suppress_header:
             self._send_sender_header_card(
@@ -1067,6 +1163,9 @@ class RelayBotService:
             if cmd in ("/start", "/status"):
                 self._send_status_card()
                 return
+            if cmd in ("/chats", "/recent"):
+                self._send_recent_chats_card(page=0)
+                return
             if cmd == "/setwelcome":
                 self._handle_setwelcome(rest.strip())
                 return
@@ -1084,7 +1183,7 @@ class RelayBotService:
             if not (isinstance(reply_to, dict) and reply_to.get("message_id")):
                 self._safe_send(
                     self.owner_user_id,
-                    "❓ 未识别的指令。可用指令：/status、/setwelcome、/ban、/allow、/clear。如确实要给对方发送以 / 开头的文本，请直接回复对方的消息。",
+                    "❓ 未识别的指令。可用指令：/chats、/status、/clear、/setwelcome、/ban、/allow。如确实要给对方发送以 / 开头的文本，请直接回复对方的消息。",
                     disable_notification=False,
                 )
                 return
@@ -1097,7 +1196,7 @@ class RelayBotService:
         if active_peer_id is None:
             self._safe_send(
                 self.owner_user_id,
-                "💡 当前没有默认直发对象。收到非广告消息后会自动指向对方，也可直接<b>回复</b>某条转发消息回信，或发送 /status 查看状态。",
+                "💡 当前没有默认直发对象。收到非广告消息后会自动指向对方，可发送 /chats 选择最近聊天的人，直接<b>回复</b>某条转发消息，或发送 /status 查看状态。",
                 disable_notification=False,
             )
             return
@@ -1107,12 +1206,105 @@ class RelayBotService:
             self._clear_active_peer_if_matches(active_peer_id)
             self._safe_send(
                 self.owner_user_id,
-                "⚠️ 原默认直发对象已被拉黑，已自动取消指向。请等待新消息或直接<b>回复</b>某条转发消息来回信。",
+                "⚠️ 原默认直发对象已被拉黑，已自动取消指向。可发送 /chats 选择最近聊天的人，或直接<b>回复</b>某条转发消息来回信。",
                 disable_notification=False,
             )
             return
 
         self._send_owner_message_to_peer(msg_id, active_peer_id, switch_active=False)
+
+    def _build_recent_chats_view(self, page: int = 0) -> tuple[str, dict[str, Any]]:
+        store = self.adblock.store
+        uid = self.owner_user_id
+        active_peer_id = self._get_active_peer_id()
+        if active_peer_id is not None and store.get_peer(uid, active_peer_id)["status"] == "blocked":
+            self._clear_active_peer_if_matches(active_peer_id)
+            active_peer_id = None
+        if active_peer_id is not None:
+            a_name, a_un = self._resolve_peer_display(active_peer_id)
+            active_desc = self.adblock._format_peer_link(active_peer_id, a_name, a_un)
+        else:
+            active_desc = "无"
+
+        safe_page = max(0, int(page))
+        rows, total = store.list_relay_recent_peers(
+            owner_user_id=uid,
+            bot_id=self._bot_id(),
+            limit=_CHATS_PAGE_SIZE,
+            offset=safe_page * _CHATS_PAGE_SIZE,
+            include_blocked=False,
+        )
+        max_page = max(0, (total - 1) // _CHATS_PAGE_SIZE) if total > 0 else 0
+        if total > 0 and safe_page > max_page:
+            safe_page = max_page
+            rows, total = store.list_relay_recent_peers(
+                owner_user_id=uid,
+                bot_id=self._bot_id(),
+                limit=_CHATS_PAGE_SIZE,
+                offset=safe_page * _CHATS_PAGE_SIZE,
+                include_blocked=False,
+            )
+
+        buttons: list[list[dict[str, str]]] = []
+        if not rows:
+            text = (
+                "💬 <b>最近聊天对象</b>\n"
+                f"🎯 <b>当前直发</b>：{active_desc}\n\n"
+                "暂无近期非广告聊天记录。收到新消息后会自动记录在这里。"
+            )
+        else:
+            lines = [
+                f"💬 <b>最近聊天对象</b>（共 {total} 人，第 {safe_page + 1}/{max_page + 1} 页）",
+                f"🎯 <b>当前直发</b>：{active_desc}",
+                "",
+            ]
+            for idx, row in enumerate(rows, start=safe_page * _CHATS_PAGE_SIZE + 1):
+                pid = int(row["peer_id"])
+                name, username = self._resolve_peer_display(pid, row.get("profile"))
+                peer_link = self.adblock._format_peer_link(pid, name, username)
+                preview = str(row.get("last_preview") or "").strip() or "历史消息"
+                rel_time = _format_relative_time(int(row.get("last_msg_at") or 0))
+                marker = "🎯 " if pid == active_peer_id else ""
+                trust_badge = " ✅" if row.get("status") == "trusted" else ""
+                lines.append(
+                    f"{idx}. {marker}{peer_link}{trust_badge} · {rel_time}\n"
+                    f"   └ <code>{html.escape(_truncate_text(preview, 80))}</code>"
+                )
+                btn_prefix = "🎯 " if pid == active_peer_id else "👤 "
+                buttons.append(
+                    [
+                        {
+                            "text": f"{btn_prefix}{_truncate_text(name, 10)}：{_truncate_text(preview, 18)}",
+                            "callback_data": f"rly_pick:{pid}:{safe_page}",
+                        }
+                    ]
+                )
+            lines.append("\n<i>点击下方按钮即可切换默认直发对象，随后直接发文字/表情/文件回信。</i>")
+            text = "\n".join(lines)
+
+        if total > _CHATS_PAGE_SIZE:
+            nav_row: list[dict[str, str]] = []
+            if safe_page > 0:
+                nav_row.append({"text": "⬅️ 上一页", "callback_data": f"rly_chats:{safe_page - 1}"})
+            if safe_page < max_page:
+                nav_row.append({"text": "下一页 ➡️", "callback_data": f"rly_chats:{safe_page + 1}"})
+            if nav_row:
+                buttons.append(nav_row)
+
+        footer_row = [{"text": "🔄 刷新", "callback_data": f"rly_chats:{safe_page}"}]
+        if active_peer_id is not None:
+            footer_row.append({"text": "🧹 取消直发", "callback_data": f"rly_clear:{safe_page}"})
+        buttons.append(footer_row)
+        return text, {"inline_keyboard": buttons}
+
+    def _send_recent_chats_card(self, page: int = 0) -> None:
+        text, markup = self._build_recent_chats_view(page)
+        self._safe_send(
+            self.owner_user_id,
+            text,
+            reply_markup=markup,
+            disable_notification=False,
+        )
 
     def _send_status_card(self) -> None:
         store = self.adblock.store
@@ -1154,6 +1346,7 @@ class RelayBotService:
             f"• 当前欢迎语：<code>{html.escape(welcome[:200])}</code>\n\n"
             "<b>用法说明</b>：\n"
             "• 收到非广告消息会自动把默认直发对象指向对方，直接发文字/表情/文件等即可回信（可发 <code>/clear</code> 取消指向）\n"
+            "• 发送 <code>/chats</code> 查看最近聊天对象及最新一条消息，点击即可切换直发目标\n"
             "• 如需回复指定对象，直接<b>回复</b>对方的转发消息或发件人卡片，即可回信并自动切换默认直发对象（同时加白）\n"
             "• 回复消息发送 <code>/ban</code> 或 <code>/allow</code>（也可后跟数字 ID）快速拉黑/加白\n"
             "• 发送 <code>/setwelcome 文案</code> 修改陌生人 /start 欢迎语（<code>/setwelcome -</code> 恢复默认）"
@@ -1311,6 +1504,38 @@ class RelayBotService:
         message_id = int(msg_obj.get("message_id") or 0)
         store = self.adblock.store
 
+        if action in ("rly_pick", "rly_chats", "rly_clear"):
+            if action == "rly_pick":
+                parts = raw_id.split(":", 1)
+                if not parts[0].lstrip("-").isdigit():
+                    self.relay_tg.answer_callback_query(cb_id, "用户 ID 无效")
+                    return
+                peer_id = int(parts[0])
+                page = int(parts[1]) if len(parts) > 1 and parts[1].lstrip("-").isdigit() else 0
+                peer = store.get_peer(self.owner_user_id, peer_id)
+                if peer["status"] == "blocked":
+                    text, markup = self._build_recent_chats_view(page)
+                    self._safe_edit(chat_id, message_id, text, reply_markup=markup)
+                    self.relay_tg.answer_callback_query(cb_id, "该联系人已被拉黑，无法切换")
+                    return
+                self._set_active_peer_id(peer_id)
+                name, _username = self._resolve_peer_display(peer_id, peer.get("profile"))
+                text, markup = self._build_recent_chats_view(page)
+                self._safe_edit(chat_id, message_id, text, reply_markup=markup)
+                self.relay_tg.answer_callback_query(cb_id, f"已切换直发对象：{_truncate_text(name, 16)}")
+                return
+
+            page = int(raw_id) if raw_id.lstrip("-").isdigit() else 0
+            if action == "rly_clear":
+                self._set_active_peer_id(None)
+                toast = "已取消默认直发对象"
+            else:
+                toast = "已刷新"
+            text, markup = self._build_recent_chats_view(page)
+            self._safe_edit(chat_id, message_id, text, reply_markup=markup)
+            self.relay_tg.answer_callback_query(cb_id, toast)
+            return
+
         if action in ("rly_allowp", "rly_banp", "rly_resetp"):
             if not raw_id.lstrip("-").isdigit():
                 self.relay_tg.answer_callback_query(cb_id, "用户 ID 无效")
@@ -1362,6 +1587,17 @@ class RelayBotService:
         if action == "rly_allow":
             store.set_peer_status(self.owner_user_id, peer_id, "trusted", "manual_allow")
             self._set_active_peer_id(peer_id)
+            summary_lines = [ln.strip() for ln in str(entry.get("content_summary") or "").splitlines() if ln.strip()]
+            allow_preview = _truncate_text(summary_lines[-1], 200) if summary_lines else ""
+            raw_mids = entry.get("deleted_msg_ids") or []
+            allow_mid = int(raw_mids[-1]) if raw_mids else 0
+            store.upsert_relay_recent_peer(
+                peer_id,
+                owner_user_id=self.owner_user_id,
+                bot_id=self._bot_id(),
+                last_msg_id=allow_mid,
+                last_preview=allow_preview,
+            )
             resend_note = ""
             if entry["deleted"] and entry["deleted_msg_ids"]:
                 forwarded_any = False
