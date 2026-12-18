@@ -1,18 +1,25 @@
 """Unit tests for Telegram Business private-chat ad blocker & recycle bin."""
 from __future__ import annotations
 
+import base64
+import email.message
+import io
+import json
 import tempfile
 import time
 import unittest
 import urllib.error
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 from db import LIMIT_BYOK_ONLY, Store
 from detector import (
     LLMResponseParseError,
     OpenAIClassifier,
     Verdict,
+    _detect_image_mime,
+    _prepare_image_for_llm,
     apply_post_llm_guardrails,
     extract_signals,
     fast_rule_check,
@@ -2336,6 +2343,309 @@ class AdBlockTests(unittest.TestCase):
         self.assertEqual(btg_stop.get_me_calls, 1)
         self.assertEqual(delays_stop, [2.0])
 
+    def test_visual_file_id_and_sticker_metadata_extraction(self) -> None:
+        # 1. Static WebP sticker <= 500KB -> picks sticker file_id and records sticker_info + set_name
+        sig_static = extract_signals(
+            {
+                "from": {"id": 96001, "first_name": "茂林"},
+                "sticker": {
+                    "file_id": "st_static_webp",
+                    "file_size": 120_000,
+                    "set_name": "LuckCasino66U",
+                    "emoji": "🎰",
+                    "is_animated": False,
+                    "is_video": False,
+                    "thumbnail": {"file_id": "st_static_thumb"},
+                },
+            }
+        )
+        self.assertEqual(sig_static["media_kind"], "sticker")
+        self.assertEqual(sig_static["photo_file_id"], "st_static_webp")
+        self.assertEqual(
+            sig_static["sticker_info"],
+            {"set_name": "LuckCasino66U", "emoji": "🎰", "is_animated": False, "is_video": False},
+        )
+        self.assertIn("贴纸包: LuckCasino66U", sig_static["extra_text"])
+
+        # 2. Oversized static sticker (> 500KB) -> falls back to thumbnail
+        sig_big = extract_signals(
+            {
+                "from": {"id": 96002, "first_name": "BigSticker"},
+                "sticker": {
+                    "file_id": "st_huge_webp",
+                    "file_size": 700_000,
+                    "is_animated": False,
+                    "is_video": False,
+                    "thumb": {"file_id": "st_big_legacy_thumb"},
+                },
+            }
+        )
+        self.assertEqual(sig_big["photo_file_id"], "st_big_legacy_thumb")
+
+        # 3. Animated (.tgs) & video (.webm) stickers NEVER return raw file_id; only thumbnail
+        sig_anim = extract_signals(
+            {
+                "from": {"id": 96003, "first_name": "AnimSticker"},
+                "sticker": {
+                    "file_id": "st_tgs_blob",
+                    "file_size": 25_000,
+                    "is_animated": True,
+                    "is_video": False,
+                    "thumbnail": {"file_id": "st_anim_thumb"},
+                },
+            }
+        )
+        self.assertEqual(sig_anim["photo_file_id"], "st_anim_thumb")
+
+        sig_vid_no_thumb = extract_signals(
+            {
+                "from": {"id": 96004, "first_name": "VidSticker"},
+                "sticker": {
+                    "file_id": "st_webm_blob",
+                    "file_size": 50_000,
+                    "is_animated": False,
+                    "is_video": True,
+                },
+            }
+        )
+        self.assertIsNone(sig_vid_no_thumb["photo_file_id"])
+
+        # 4. animation / video / video_note extract thumbnail
+        for kind, thumb_id in (("animation", "gif_t"), ("video", "vid_t"), ("video_note", "vnote_t")):
+            sig_m = extract_signals(
+                {
+                    "from": {"id": 96005, "first_name": "MediaPeer"},
+                    kind: {"file_id": f"{kind}_raw", "thumbnail": {"file_id": thumb_id}},
+                }
+            )
+            self.assertEqual(sig_m["media_kind"], kind)
+            self.assertEqual(sig_m["photo_file_id"], thumb_id)
+
+        # 5. document: image <= 500KB picks file_id; oversized image or PDF picks thumbnail
+        sig_doc_img = extract_signals(
+            {
+                "from": {"id": 96006, "first_name": "DocImg"},
+                "document": {
+                    "file_id": "doc_png_1",
+                    "mime_type": "image/png",
+                    "file_size": 80_000,
+                    "thumbnail": {"file_id": "doc_png_thumb"},
+                },
+            }
+        )
+        self.assertEqual(sig_doc_img["photo_file_id"], "doc_png_1")
+
+        sig_doc_big = extract_signals(
+            {
+                "from": {"id": 96007, "first_name": "DocBig"},
+                "document": {
+                    "file_id": "doc_png_huge",
+                    "mime_type": "image/png",
+                    "file_size": 900_000,
+                    "thumbnail": {"file_id": "doc_big_thumb"},
+                },
+            }
+        )
+        self.assertEqual(sig_doc_big["photo_file_id"], "doc_big_thumb")
+
+        sig_doc_pdf = extract_signals(
+            {
+                "from": {"id": 96008, "first_name": "DocPdf"},
+                "document": {
+                    "file_id": "doc_pdf_1",
+                    "mime_type": "application/pdf",
+                    "file_size": 60_000,
+                    "thumbnail": {"file_id": "doc_pdf_thumb"},
+                },
+            }
+        )
+        self.assertEqual(sig_doc_pdf["photo_file_id"], "doc_pdf_thumb")
+
+        # 6. paid_media extracts nested photo or video thumbnail
+        sig_paid_photo = extract_signals(
+            {
+                "from": {"id": 96009, "first_name": "PaidPhoto"},
+                "paid_media": {
+                    "star_count": 10,
+                    "paid_media": [
+                        {
+                            "type": "photo",
+                            "photo": [{"file_id": "paid_p_sm", "width": 320, "file_size": 12_000}],
+                        }
+                    ],
+                },
+            }
+        )
+        self.assertEqual(sig_paid_photo["photo_file_id"], "paid_p_sm")
+
+        sig_paid_vid = extract_signals(
+            {
+                "from": {"id": 96010, "first_name": "PaidVid"},
+                "paid_media": {
+                    "star_count": 20,
+                    "paid_media": [
+                        {
+                            "type": "video",
+                            "video": {"file_id": "paid_v", "thumbnail": {"file_id": "paid_v_thumb"}},
+                        }
+                    ],
+                },
+            }
+        )
+        self.assertEqual(sig_paid_vid["photo_file_id"], "paid_v_thumb")
+
+    def test_fast_rule_sticker_escalates_clean_peer_and_kills_ad_name(self) -> None:
+        # 1. Clean stranger sending ONLY a sticker -> must NOT be skipped as 0-LLM ham (returns None -> LLM vision)
+        clean_sticker_sig = extract_signals(
+            {
+                "from": {"id": 96101, "first_name": "茂林"},
+                "sticker": {"file_id": "st_clean_or_ad", "file_size": 10_000},
+            }
+        )
+        self.assertIsNone(fast_rule_check(clean_sticker_sig, []))
+
+        # 2. Clean stranger sending plain text "你好" -> still 0-LLM ham fast pass
+        clean_text_sig = extract_signals({"from": {"id": 96102, "first_name": "Alice"}, "text": "你好"})
+        v_text = fast_rule_check(clean_text_sig, [])
+        self.assertIsNotNone(v_text)
+        assert v_text is not None
+        self.assertEqual(v_text.verdict, "ham")
+        self.assertFalse(v_text.used_llm)
+
+        # 3. Ad-named stranger sending ONLY a sticker -> Rule 3 still 0-LLM instant kill
+        ad_sticker_sig = extract_signals(
+            {
+                "from": {"id": 96103, "first_name": "低价代充ChatGPT/Claude"},
+                "sticker": {"file_id": "st_ad_name", "file_size": 10_000},
+            }
+        )
+        v_ad = fast_rule_check(ad_sticker_sig, [])
+        self.assertIsNotNone(v_ad)
+        assert v_ad is not None
+        self.assertEqual(v_ad.verdict, "spam")
+        self.assertFalse(v_ad.used_llm)
+
+    def test_image_mime_detection_webp_normalization_and_vision_fallback(self) -> None:
+        from PIL import Image
+
+        def _make_img_bytes(mode: str, size: tuple[int, int], fmt: str, **save_kw: Any) -> bytes:
+            color = (220, 40, 40, 128) if "A" in mode else (220, 40, 40)
+            img = Image.new(mode, size, color)
+            buf = io.BytesIO()
+            img.save(buf, format=fmt, **save_kw)
+            return buf.getvalue()
+
+        jpeg_raw = _make_img_bytes("RGB", (64, 64), "JPEG")
+        png_raw = _make_img_bytes("RGBA", (64, 64), "PNG")
+        webp_rgb_big = _make_img_bytes("RGB", (700, 700), "WEBP")
+        webp_rgba = _make_img_bytes("RGBA", (200, 200), "WEBP")
+        gif_raw = _make_img_bytes("RGB", (64, 64), "GIF")
+        tgs_gzip = b"\x1f\x8b\x08\x00\x00\x00\x00\x00fake-tgs-lottie"
+
+        self.assertEqual(_detect_image_mime(jpeg_raw), "image/jpeg")
+        self.assertEqual(_detect_image_mime(png_raw), "image/png")
+        self.assertEqual(_detect_image_mime(webp_rgb_big), "image/webp")
+        self.assertEqual(_detect_image_mime(gif_raw), "image/gif")
+        self.assertIsNone(_detect_image_mime(tgs_gzip))
+        self.assertIsNone(_detect_image_mime(b"fake-jpeg"))
+
+        prep_jpeg = _prepare_image_for_llm(jpeg_raw)
+        prep_png = _prepare_image_for_llm(png_raw)
+        prep_webp_rgb = _prepare_image_for_llm(webp_rgb_big)
+        prep_webp_rgba = _prepare_image_for_llm(webp_rgba)
+        assert prep_jpeg and prep_png and prep_webp_rgb and prep_webp_rgba
+        self.assertEqual(prep_jpeg, (jpeg_raw, "image/jpeg"))
+        self.assertEqual(prep_png, (png_raw, "image/png"))
+        self.assertEqual(prep_webp_rgb[1], "image/jpeg")
+        self.assertTrue(prep_webp_rgb[0].startswith(b"\xff\xd8\xff"))
+        with Image.open(io.BytesIO(prep_webp_rgb[0])) as out_rgb:
+            self.assertLessEqual(max(out_rgb.size), 512)
+        self.assertEqual(prep_webp_rgba[1], "image/png")
+        self.assertTrue(prep_webp_rgba[0].startswith(b"\x89PNG\r\n\x1a\n"))
+        self.assertIsNone(_prepare_image_for_llm(tgs_gzip))
+
+        # OpenAIClassifier uses detected data:image/png MIME (not hardcoded jpeg) & includes sticker_info
+        sig_st = extract_signals(
+            {
+                "from": {"id": 96201, "first_name": "茂林"},
+                "sticker": {"file_id": "st_1", "set_name": "CasinoPack", "emoji": "🎰"},
+            }
+        )
+        posted_bodies: list[dict[str, Any]] = []
+
+        class _FakeHTTPResp:
+            def __init__(self, payload: dict[str, Any]) -> None:
+                self._raw = json.dumps(payload).encode("utf-8")
+
+            def read(self) -> bytes:
+                return self._raw
+
+            def __enter__(self) -> "_FakeHTTPResp":
+                return self
+
+            def __exit__(self, *args: Any) -> None:
+                return None
+
+        def _fake_urlopen_png(req: Any, timeout: float = 18.0) -> _FakeHTTPResp:
+            posted_bodies.append(json.loads(req.data.decode("utf-8")))
+            return _FakeHTTPResp(
+                {
+                    "choices": [
+                        {
+                            "message": {
+                                "content": '{"verdict":"spam","confidence":0.96,"category":"porn_gambling","reason_zh":"贴纸含博彩彩金推广"}'
+                            }
+                        }
+                    ]
+                }
+            )
+
+        clf = OpenAIClassifier("https://api.example.invalid/v1", "sk-test-0000", "deepseek-flash")
+        with patch("urllib.request.urlopen", side_effect=_fake_urlopen_png):
+            v_png = clf.classify(sig_st, [], png_raw)
+        self.assertEqual(v_png.verdict, "spam")
+        self.assertEqual(len(posted_bodies), 1)
+        u_content = posted_bodies[0]["messages"][1]["content"]
+        self.assertIsInstance(u_content, list)
+        self.assertIn('"sticker_info": {', u_content[0]["text"])
+        expected_b64 = base64.b64encode(png_raw).decode("ascii")
+        self.assertEqual(u_content[1]["image_url"]["url"], f"data:image/png;base64,{expected_b64}")
+
+        # Fallback to text-only if model endpoint rejects image_url with HTTP 400
+        fallback_bodies: list[dict[str, Any]] = []
+
+        def _fake_urlopen_reject_image(req: Any, timeout: float = 18.0) -> _FakeHTTPResp:
+            body = json.loads(req.data.decode("utf-8"))
+            fallback_bodies.append(body)
+            content = body["messages"][1]["content"]
+            if isinstance(content, list):
+                raise urllib.error.HTTPError(
+                    req.full_url,
+                    400,
+                    "Bad Request",
+                    email.message.Message(),
+                    io.BytesIO(b'{"error":{"message":"vision unsupported"}}'),
+                )
+            return _FakeHTTPResp(
+                {
+                    "choices": [
+                        {
+                            "message": {
+                                "content": '{"verdict":"suspicious","confidence":0.62,"category":"pig_butchering_bait","reason_zh":"纯文本回退识别"}'
+                            }
+                        }
+                    ]
+                }
+            )
+
+        with patch("urllib.request.urlopen", side_effect=_fake_urlopen_reject_image):
+            v_fallback = clf.classify(sig_st, [], png_raw)
+        self.assertEqual(v_fallback.verdict, "suspicious")
+        self.assertTrue(any(isinstance(b["messages"][1]["content"], list) for b in fallback_bodies))
+        self.assertIsInstance(fallback_bodies[-1]["messages"][1]["content"], str)
+        self.assertEqual(len(fallback_bodies), 4)
+
+
 
 class FakeRelayTG(FakeTG):
     def __init__(self, *, username: str = "my_relay_bot", bot_id: int = 900000002) -> None:
@@ -3409,6 +3719,104 @@ class RelayBotTests(unittest.TestCase):
         manager.stop_all(timeout=2.0)
         for t in threads:
             self.assertFalse(t.is_alive())
+
+    def test_burst_gambling_sticker_with_bait_text_downloads_image_and_auto_bans(self) -> None:
+        from PIL import Image
+
+        webp_buf = io.BytesIO()
+        Image.new("RGBA", (128, 128), (180, 20, 20, 255)).save(webp_buf, format="WEBP")
+        sticker_webp_bytes = webp_buf.getvalue()
+
+        captured_calls: list[tuple[dict[str, Any], list[str], bytes | None]] = []
+
+        def inspect_classify(
+            signals: dict[str, Any], prior_context: list[str], image_bytes: bytes | None = None
+        ) -> Verdict:
+            captured_calls.append((dict(signals), list(prior_context), image_bytes))
+            return Verdict("spam", 0.96, "porn_gambling", "贴纸含鸿运娱乐场66U彩金博彩广告", used_llm=True)
+
+        self.clf.classify = inspect_classify  # type: ignore[method-assign]
+        self.relay_tg.download_file_bytes = lambda fid, max_bytes=1_200_000: (  # type: ignore[method-assign]
+            self.relay_tg.download_calls.append(fid) or sticker_webp_bytes
+        )
+        relay_burst = RelayBotService(self.svc, self.relay_tg, owner_user_id=10001, burst_window_sec=0.12)
+        relay_burst.bot_info = self.relay_tg.get_me()
+        self.addCleanup(relay_burst.cancel_pending_bursts)
+
+        # Simulate real attack: gambling sticker followed immediately by fake acquaintance text
+        relay_burst.handle_message(
+            {
+                "message_id": 8101,
+                "chat": {"id": 92081, "type": "private"},
+                "from": {"id": 92081, "first_name": "茂林", "username": "AAA9956811aa"},
+                "sticker": {
+                    "file_id": "st_gamble",
+                    "file_size": len(sticker_webp_bytes),
+                    "set_name": "HongYun66U",
+                    "emoji": "🎰",
+                    "is_animated": False,
+                    "is_video": False,
+                },
+            }
+        )
+        time.sleep(0.02)
+        relay_burst.handle_message(
+            {
+                "message_id": 8102,
+                "chat": {"id": 92081, "type": "private"},
+                "from": {"id": 92081, "first_name": "茂林", "username": "AAA9956811aa"},
+                "text": "董事长 怎么换了个号",
+            }
+        )
+
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and not self.store.list_recent_recycle(10001):
+            time.sleep(0.02)
+
+        entries = self.store.list_recent_recycle(10001)
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(len(captured_calls), 1)
+        self.assertEqual(self.relay_tg.download_calls, ["st_gamble"])
+        sig_seen, _ctx_seen, img_seen = captured_calls[0]
+        self.assertEqual(sig_seen["media_kind"], "sticker")
+        self.assertEqual(sig_seen["photo_file_id"], "st_gamble")
+        self.assertEqual(sig_seen["text"], "董事长 怎么换了个号")
+        self.assertEqual(sig_seen["sticker_info"]["set_name"], "HongYun66U")
+        self.assertEqual(img_seen, sticker_webp_bytes)
+        self.assertEqual(self.relay_tg.forwarded_messages, [])
+        self.assertEqual(self.store.get_peer(10001, 92081)["status"], "blocked")
+        self.assertEqual(entries[0]["deleted_msg_ids"], [8101, 8102])
+
+    def test_standalone_clean_sticker_downloads_image_and_forwards_when_ham(self) -> None:
+        from PIL import Image
+
+        webp_buf = io.BytesIO()
+        Image.new("RGB", (96, 96), (255, 210, 220)).save(webp_buf, format="WEBP")
+        sticker_bytes = webp_buf.getvalue()
+
+        captured: list[bytes | None] = []
+
+        def ham_classify(signals: dict[str, Any], prior_context: list[str], image_bytes: bytes | None = None) -> Verdict:
+            captured.append(image_bytes)
+            return Verdict("ham", 0.08, "normal", "普通萌宠打招呼贴纸", used_llm=True)
+
+        self.clf.classify = ham_classify  # type: ignore[method-assign]
+        self.relay_tg.download_file_bytes = lambda fid, max_bytes=1_200_000: (  # type: ignore[method-assign]
+            self.relay_tg.download_calls.append(fid) or sticker_bytes
+        )
+
+        self.relay.handle_message(
+            {
+                "message_id": 8201,
+                "chat": {"id": 92082, "type": "private"},
+                "from": {"id": 92082, "first_name": "CatFriend"},
+                "sticker": {"file_id": "st_cute_cat", "file_size": len(sticker_bytes), "set_name": "CuteCatPack"},
+            }
+        )
+        self.assertEqual(self.relay_tg.download_calls, ["st_cute_cat"])
+        self.assertEqual(captured, [sticker_bytes])
+        self.assertEqual([f["orig_message_id"] for f in self.relay_tg.forwarded_messages], [8201])
+
 
 
 if __name__ == "__main__":

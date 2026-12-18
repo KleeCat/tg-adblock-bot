@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 from dataclasses import dataclass
+import io
 import ipaddress
 import json
 import re
@@ -124,6 +125,7 @@ SYSTEM_PROMPT = """你是 Telegram 个人账号「聊天自动化（Business Mod
 3. 昵称/简介挂广告的引流号（仅限空壳打招呼或主动推销）：当陌生人发送者的昵称（sender_name）或个人简介（sender_bio）明确挂着商业卖货/代充/官Key/发卡/招代理/群发/引流/福利群/广告频道/灰产/色情/博彩/加密币承兑（如 UPAY USDT + 链接）或空格拆字营销，且对方发来的只是空壳打招呼（“你好/在吗/hi/表情/贴纸/空消息”）或向号主推销拉客时，必须直接以高置信度（>= 0.90）判定为 "spam"（category 填 "profile_bio_spam" 或 "promo_ad"）。注意：若对方正文是在向号主求购/询价/谈具体业务，不属于此条，请按下方 "ham" 规则放行。
 4. 诈骗与钓鱼：伪装 Telegram 官方安全中心/冻结通知骗点击链接或验证码、网赚刷单日结兼职、虚假空投领币海报/二维码图片、谐音字/拆字/异体字/Emoji拼字推广、从营销频道直接转发的广告软文。
 5. 核对清单/自定义表情拼字/联系人名片/投票/文件引流（高频绕过手段）：陌生人冷启动发送或转发核对清单（checklist）、联系人名片（contact）、投票（poll）、地点卡片（venue）或文件，若清单标题/任务项、名片昵称/电话备注/vCard、投票标题选项、文件名或引用内容里包含商品批发零售、实卡/SIM/eSIM、官Key/低价账号/代开/灰产/色情/博彩、交流群、主页引流或 @xxx_bot 购买入口，或者使用大量自定义表情（custom_emoji_count 较高，用于在 Telegram 中拼字/红色高亮文字绕过纯文本过滤，文本里常表现为占位 emoji），一律以高置信度（>= 0.92）判定为 "spam"（category 填 "promo_ad"），绝不能因看不到拼字内容而当成空消息放行。
+6. 图片/贴纸/动图/视频封面的视觉广告：当陌生人发送的图片（photo）、贴纸（sticker）、GIF动图或视频缩略图（animation/video/video_note）、图片文件画面本身包含推广海报或广告文字（例如线上娱乐场、博彩、彩金/注册送U、充值返水、色情约炮、发卡代充、招商引流、二维码领福利等）时，即使附带文字伪装熟人寒暄（如「董事长怎么换号了」）或单独发图不说话，也必须直接以高置信度（>= 0.92）判定为 "spam"（按内容填 "porn_gambling" / "promo_ad" / "black_market" / "scam_phishing"），绝不能因文字看似寒暄而降级为 "suspicious"。
 
 判定为 "suspicious"（置信度 0.55 - 0.81）的场景：
 - 典型的疑似杀猪盘莫名搭讪（如毫无根据地认错人：“李总最近忙啥呢？”“你是林姐推荐的设计师吗？”“可以认识一下交个朋友吗”），尚无外链但也无真实业务上下文。
@@ -132,6 +134,7 @@ SYSTEM_PROMPT = """你是 Telegram 个人账号「聊天自动化（Business Mod
 1. **向号主求购/询价/咨询的真实买家或同行（重点防误杀）**：请严格区分「向号主买/问/求」与「向号主卖/推销/拉客」。只要对方是在向号主询问或求购具体服务/流媒体/节点/家宽/AI订阅（例如「你好，需要一个香港节点」「你有 20x gemini 的码吗」「YTB 美区年付」「请问油管/YouTube/奈飞/Netflix/Spotify 还有位置吗」「大佬家宽落地怎么上车」），且正文不含外链、频道推广、发卡网、招代理或群发推销话术，必须判定为 "ham"！即使发送者昵称带有行业词（如「Ai订阅定制账户 小程」），只要正文是在向号主询货或求购，也必须以正文意图为准判为 "ham"。
 2. **个人双向联系机器人不是广告引流**：Telegram 普通用户的个人简介（sender_bio）里只挂一个个人双向联系 bot（如「快速联系我 @xxx4ward_bot」「双向联系 @xxx_bot」「contact @xxxbot」）属于防私聊/防双向的常见正常设置，绝不能仅凭简介里挂着联系 bot 就判为 "profile_bio_spam" 或 "spam"。
 3. **常规正常沟通与号主放行词**：真实人类找号主谈具体事务（技术开发、开源项目、服务器/网络运维、正常朋友打招呼、熟人转介绍且说得出具体事项、正常发送 GitHub/文档链接或代码报错截图、正常对账沟通），或命中 `owner_whitelist_keywords` 的正常业务咨询，必须判为 "ham"。
+4. **普通日常表情包/贴纸/动图不误杀**：如果贴纸（sticker）或动图（animation）画面只是常规情绪表达、萌宠、动漫、日常打招呼表情包（画面无商业推广文字、无网址/二维码/博彩诱导、贴纸包名称无营销引流字样），且发送者昵称与简介干净、附带内容无推广诈骗意图，必须判定为 "ham"。
 
 只输出严格符合要求的 JSON：
 {"verdict": "spam" | "suspicious" | "ham", "confidence": 0.0~1.0, "category": "black_market" | "porn_gambling" | "scam_phishing" | "promo_ad" | "profile_bio_spam" | "pig_butchering_bait" | "normal", "reason_zh": "25字以内的中文判定依据"}"""
@@ -244,6 +247,83 @@ _KNOWN_MSG_KEYS = frozenset(
 )
 
 
+def _pick_photo_from_list(photos: Any) -> str | None:
+    if not isinstance(photos, list) or not photos:
+        return None
+    # Choose largest photo <= 1000px / <= 500KB, or fallback to second-largest
+    candidates = [
+        p
+        for p in photos
+        if isinstance(p, dict) and int(p.get("file_size") or 0) <= 500_000 and int(p.get("width") or 0) <= 1000
+    ]
+    chosen = candidates[-1] if candidates else photos[min(1, len(photos) - 1)]
+    if isinstance(chosen, dict) and isinstance(chosen.get("file_id"), str) and chosen["file_id"].strip():
+        return chosen["file_id"]
+    return None
+
+
+def _pick_thumbnail_file_id(media_obj: Any) -> str | None:
+    if not isinstance(media_obj, dict):
+        return None
+    for key in ("thumbnail", "thumb"):
+        thumb = media_obj.get(key)
+        if isinstance(thumb, dict):
+            fid = thumb.get("file_id")
+            if isinstance(fid, str) and fid.strip():
+                return fid
+    return None
+
+
+def _pick_visual_file_id(msg: dict[str, Any]) -> str | None:
+    photo_fid = _pick_photo_from_list(msg.get("photo"))
+    if photo_fid:
+        return photo_fid
+
+    sticker = msg.get("sticker")
+    if isinstance(sticker, dict):
+        # Never download raw .tgs / .webm blobs for animated/video stickers; use their raster thumbnail
+        if sticker.get("is_animated") or sticker.get("is_video"):
+            return _pick_thumbnail_file_id(sticker)
+        fid = sticker.get("file_id")
+        if isinstance(fid, str) and fid.strip() and int(sticker.get("file_size") or 0) <= 500_000:
+            return fid
+        return _pick_thumbnail_file_id(sticker)
+
+    for mk in ("animation", "video", "video_note"):
+        fid = _pick_thumbnail_file_id(msg.get(mk))
+        if fid:
+            return fid
+
+    doc = msg.get("document")
+    if isinstance(doc, dict):
+        mime = str(doc.get("mime_type") or "").lower().strip()
+        fid = doc.get("file_id")
+        if (
+            mime in ("image/jpeg", "image/png", "image/webp", "image/gif")
+            and isinstance(fid, str)
+            and fid.strip()
+            and int(doc.get("file_size") or 0) <= 500_000
+        ):
+            return fid
+        thumb_fid = _pick_thumbnail_file_id(doc)
+        if thumb_fid:
+            return thumb_fid
+
+    paid_media = msg.get("paid_media")
+    if isinstance(paid_media, dict):
+        for pm in (paid_media.get("paid_media") or [])[:4]:
+            if not isinstance(pm, dict):
+                continue
+            pm_photo_fid = _pick_photo_from_list(pm.get("photo"))
+            if pm_photo_fid:
+                return pm_photo_fid
+            pm_video_fid = _pick_thumbnail_file_id(pm.get("video"))
+            if pm_video_fid:
+                return pm_video_fid
+
+    return None
+
+
 def extract_signals(msg: dict[str, Any], peer_profile: dict[str, Any] | None = None) -> dict[str, Any]:
     text = str(msg.get("text") or msg.get("caption") or "").strip()
 
@@ -309,16 +389,8 @@ def extract_signals(msg: dict[str, Any], peer_profile: dict[str, Any] | None = N
                         inline_buttons.append(f"{label}->{burl}" if burl else label)
 
     media_kind = "text"
-    photo_file_id = None
     if isinstance(msg.get("photo"), list) and msg["photo"]:
         media_kind = "photo"
-        # Choose largest photo <= 800px / <= 500KB, or fallback to second-largest
-        candidates = [
-            p for p in msg["photo"]
-            if int(p.get("file_size") or 0) <= 500_000 and int(p.get("width") or 0) <= 1000
-        ]
-        chosen = candidates[-1] if candidates else msg["photo"][min(1, len(msg["photo"]) - 1)]
-        photo_file_id = chosen.get("file_id")
     else:
         for k in (
             "checklist",
@@ -344,10 +416,25 @@ def extract_signals(msg: dict[str, Any], peer_profile: dict[str, Any] | None = N
             if k in msg:
                 media_kind = k
                 break
+    photo_file_id = _pick_visual_file_id(msg)
 
     contact_info: dict[str, Any] | None = None
     checklist_info: dict[str, Any] | None = None
+    sticker_info: dict[str, Any] | None = None
     extra_parts: list[str] = []
+
+    st = msg.get("sticker")
+    if isinstance(st, dict):
+        st_set = str(st.get("set_name") or "").strip()[:120]
+        st_emoji = str(st.get("emoji") or "").strip()[:16]
+        sticker_info = {
+            "set_name": st_set,
+            "emoji": st_emoji,
+            "is_animated": bool(st.get("is_animated")),
+            "is_video": bool(st.get("is_video")),
+        }
+        if st_set:
+            extra_parts.append(f"贴纸包: {st_set}")
 
     cl = msg.get("checklist")
     if isinstance(cl, dict):
@@ -542,6 +629,7 @@ def extract_signals(msg: dict[str, Any], peer_profile: dict[str, Any] | None = N
     return {
         "text": text,
         "extra_text": extra_text,
+        "sticker_info": sticker_info,
         "contact_info": contact_info,
         "checklist_info": checklist_info,
         "hidden_urls": list(dict.fromkeys(hidden_urls))[:8],
@@ -819,7 +907,8 @@ def fast_rule_check(
         and not name_suspicious_style
     )
     no_special_entities = (
-        signals["media_kind"] in ("text", "sticker")
+        signals["media_kind"] == "text"
+        and not signals.get("photo_file_id")
         and not signals.get("extra_text")
         and not signals["hidden_urls"]
         and not signals["forward_info"]
@@ -830,10 +919,8 @@ def fast_rule_check(
         not prior_context
         and profile_clean
         and no_special_entities
-        and (
-            (signals["media_kind"] == "text" and bool(PURE_GREETING_RE.match(text)))
-            or (signals["media_kind"] == "sticker" and not text)
-        )
+        and signals["media_kind"] == "text"
+        and bool(PURE_GREETING_RE.match(text))
     ):
         return Verdict(
             verdict="ham",
@@ -1122,6 +1209,51 @@ def _describe_http_error(code: int, raw_body: str = "") -> str:
     return f"HTTP {code}" + (f"：{snippet}" if snippet else "")
 
 
+def _detect_image_mime(raw: bytes | None) -> str | None:
+    if not isinstance(raw, (bytes, bytearray)) or len(raw) < 12:
+        return None
+    buf = bytes(raw[:16])
+    if buf.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if buf.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if buf[:4] == b"RIFF" and buf[8:12] == b"WEBP":
+        return "image/webp"
+    if buf[:6] in (b"GIF87a", b"GIF89a"):
+        return "image/gif"
+    return None
+
+
+def _prepare_image_for_llm(raw: bytes | None) -> tuple[bytes, str] | None:
+    mime = _detect_image_mime(raw)
+    if not mime or not raw:
+        return None
+    raw_bytes = bytes(raw)
+    if mime in ("image/jpeg", "image/png"):
+        return raw_bytes, mime
+    try:
+        from PIL import Image  # type: ignore[import-not-found]
+    except ImportError:
+        return raw_bytes, mime
+
+    try:
+        with Image.open(io.BytesIO(raw_bytes)) as img:
+            has_alpha = img.mode in ("RGBA", "LA", "PA") or (
+                img.mode == "P" and "transparency" in img.info
+            )
+            converted = img.convert("RGBA" if has_alpha else "RGB")
+            if max(converted.size) > 512:
+                converted.thumbnail((512, 512))
+            out = io.BytesIO()
+            if has_alpha:
+                converted.save(out, format="PNG", optimize=True)
+                return out.getvalue(), "image/png"
+            converted.save(out, format="JPEG", quality=85)
+            return out.getvalue(), "image/jpeg"
+    except Exception:
+        return raw_bytes, mime
+
+
 class OpenAIClassifier:
     def __init__(
         self,
@@ -1303,6 +1435,7 @@ class OpenAIClassifier:
             "sender_bio": signals["sender_bio"],
             "is_premium": signals["is_premium"],
             "media_kind": signals["media_kind"],
+            "sticker_info": signals.get("sticker_info"),
             "contact_card": signals.get("contact_info"),
             "checklist": signals.get("checklist_info"),
             "extra_payload_text": signals.get("extra_text") or "",
@@ -1321,42 +1454,49 @@ class OpenAIClassifier:
             context_payload, ensure_ascii=False, indent=2
         )
 
-        if image_jpeg_bytes:
-            b64 = base64.b64encode(image_jpeg_bytes).decode("ascii")
-            user_content: Any = [
+        prepared_img = _prepare_image_for_llm(image_jpeg_bytes)
+        if prepared_img is not None:
+            img_bytes, img_mime = prepared_img
+            b64 = base64.b64encode(img_bytes).decode("ascii")
+            user_content_with_img: Any = [
                 {"type": "text", "text": user_text},
                 {
                     "type": "image_url",
-                    "image_url": {"url": f"data:image/jpeg;base64,{b64}", "detail": "low"},
+                    "image_url": {"url": f"data:{img_mime};base64,{b64}", "detail": "low"},
                 },
             ]
         else:
-            user_content = user_text
+            user_content_with_img = user_text
 
         is_reasoning = self._is_reasoning_model()
         token_key = "max_completion_tokens" if is_reasoning else "max_tokens"
         max_budget = self._classify_max_tokens()
         req_timeout = self._classify_timeout()
-        attempts: list[tuple[dict[str, Any] | None, bool]] = [
-            (VERDICT_SCHEMA, bool(self.reasoning_effort)),
-            ({"type": "json_object"}, bool(self.reasoning_effort)),
-            (None, bool(self.reasoning_effort)),
+        has_img = prepared_img is not None
+        has_effort = bool(self.reasoning_effort)
+        attempts: list[tuple[dict[str, Any] | None, bool, bool]] = [
+            (VERDICT_SCHEMA, has_effort, has_img),
+            ({"type": "json_object"}, has_effort, has_img),
+            (None, has_effort, has_img),
         ]
-        if self.reasoning_effort:
-            attempts.append(({"type": "json_object"}, False))
-            attempts.append((None, False))
+        if has_effort:
+            attempts.append(({"type": "json_object"}, False, has_img))
+            attempts.append((None, False, has_img))
+        if has_img:
+            attempts.append(({"type": "json_object"}, False, False))
+            attempts.append((None, False, False))
 
         idx = 0
         parse_retries = 0
         max_parse_retries = 2
         last_parse_err: LLMResponseParseError | None = None
         while idx < len(attempts):
-            fmt, send_effort = attempts[idx]
+            fmt, send_effort, use_image = attempts[idx]
             body: dict[str, Any] = {
                 "model": self.model,
                 "messages": [
                     {"role": "system", "content": SYSTEM_PROMPT},
-                    {"role": "user", "content": user_content},
+                    {"role": "user", "content": user_content_with_img if use_image else user_text},
                 ],
                 token_key: max_budget,
             }

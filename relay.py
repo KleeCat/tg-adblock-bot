@@ -186,6 +186,7 @@ def _merge_burst_signals(signals_list: list[dict[str, Any]]) -> dict[str, Any]:
     merged: dict[str, Any] = {
         "text": _join_unique_or_lines("text"),
         "extra_text": _join_unique_or_lines("extra_text"),
+        "sticker_info": _first_nonempty("sticker_info", None),
         "contact_info": _join_unique_or_lines("contact_info"),
         "checklist_info": _join_unique_or_lines("checklist_info"),
         "hidden_urls": list(dict.fromkeys(u for s in signals_list for u in (s.get("hidden_urls") or [])))[:8],
