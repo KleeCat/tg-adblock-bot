@@ -42,6 +42,7 @@ RELAY_OWNER_COMMANDS: list[dict[str, str]] = [
     {"command": "setwelcome", "description": "查看或修改陌生人 /start 欢迎语"},
     {"command": "ban", "description": "拉黑当前回复对象或指定用户 ID"},
     {"command": "allow", "description": "将当前回复对象或指定用户 ID 加入白名单"},
+    {"command": "clear", "description": "取消当前默认直发对象"},
 ]
 
 _TG_USER_LINK_RE = re.compile(r'<a href="tg://user\?id=-?\d+">(.*?)</a>')
@@ -249,6 +250,37 @@ class RelayBotService:
     def _offset_kv_key(self) -> str:
         bid = self._bot_id()
         return f"relay_update_offset:{bid}" if bid else f"relay_update_offset:owner_{self.owner_user_id}"
+
+    def _active_peer_kv_key(self) -> str:
+        bid = self._bot_id()
+        return f"relay_active_peer:{bid}" if bid else f"relay_active_peer:owner_{self.owner_user_id}"
+
+    def _get_active_peer_id_unlocked(self) -> int | None:
+        raw = str(self.adblock.store.get_kv(self._active_peer_kv_key()) or "").strip()
+        if raw and raw.lstrip("-").isdigit():
+            return int(raw)
+        return None
+
+    def _get_active_peer_id(self) -> int | None:
+        with self._lock:
+            return self._get_active_peer_id_unlocked()
+
+    def _set_active_peer_id_unlocked(self, peer_id: int | None) -> int | None:
+        prev = self._get_active_peer_id_unlocked()
+        val = str(int(peer_id)) if peer_id is not None else ""
+        self.adblock.store.set_kv(self._active_peer_kv_key(), val)
+        return prev
+
+    def _set_active_peer_id(self, peer_id: int | None) -> int | None:
+        with self._lock:
+            return self._set_active_peer_id_unlocked(peer_id)
+
+    def _clear_active_peer_if_matches(self, peer_id: int) -> bool:
+        with self._lock:
+            if self._get_active_peer_id_unlocked() == int(peer_id):
+                self._set_active_peer_id_unlocked(None)
+                return True
+            return False
 
     def _get_welcome_text(self) -> str:
         store = self.adblock.store
@@ -524,6 +556,7 @@ class RelayBotService:
         *,
         profile: dict[str, Any] | None = None,
         suppress_header: bool = False,
+        set_active_peer: bool = True,
     ) -> None:
         for it in items:
             self._forward_to_owner(
@@ -532,6 +565,7 @@ class RelayBotService:
                 msg_sender=it.sender,
                 profile=profile,
                 suppress_header=suppress_header,
+                set_active_peer=set_active_peer,
             )
 
     def _handle_stranger_message(
@@ -657,6 +691,7 @@ class RelayBotService:
             content_log = "\n".join(peer["recent_context"]) or extracted[-1][2]
 
             if verdict.verdict == "spam" and verdict.confidence >= self.adblock.spam_confidence:
+                self._clear_active_peer_if_matches(peer_id)
                 auto_banned = False
                 if self.adblock._is_auto_ban_enabled(self.owner_user_id):
                     store.set_peer_status(self.owner_user_id, peer_id, "blocked", "auto_spam_ban")
@@ -696,7 +731,13 @@ class RelayBotService:
                     deleted_msg_ids=deleted_ids,
                     content_summary=content_log,
                 )
-                self._forward_batch_to_owner(peer_id, items, profile=profile, suppress_header=True)
+                self._forward_batch_to_owner(
+                    peer_id,
+                    items,
+                    profile=profile,
+                    suppress_header=True,
+                    set_active_peer=False,
+                )
                 self._notify_suspicious_card(entry_id, verdict, merged_signals, content_log, peer_id, items[-1].msg_id)
                 return
 
@@ -816,6 +857,7 @@ class RelayBotService:
         msg_sender: dict[str, Any] | None = None,
         profile: dict[str, Any] | None = None,
         suppress_header: bool = False,
+        set_active_peer: bool = True,
     ) -> dict[str, Any] | None:
         if not msg_id:
             return None
@@ -848,8 +890,15 @@ class RelayBotService:
 
         now_mono = time.monotonic()
         with self._lock:
+            active_changed = False
+            if set_active_peer:
+                prev_active = self._get_active_peer_id_unlocked()
+                if prev_active != peer_id:
+                    self._set_active_peer_id_unlocked(peer_id)
+                    active_changed = True
             need_header = (
                 is_hidden_forward
+                or active_changed
                 or (self._last_relayed_peer_id != peer_id)
                 or (now_mono - self._last_relayed_at > _BURST_HEADER_INTERVAL_SEC)
             )
@@ -863,6 +912,7 @@ class RelayBotService:
                 msg_sender=msg_sender,
                 profile=profile,
                 is_hidden_forward=is_hidden_forward,
+                is_active_target=set_active_peer,
             )
         return fwd
 
@@ -874,6 +924,7 @@ class RelayBotService:
         msg_sender: dict[str, Any] | None = None,
         profile: dict[str, Any] | None = None,
         is_hidden_forward: bool = False,
+        is_active_target: bool = False,
     ) -> None:
         prof = profile or self._get_peer_profile(peer_id, msg_sender or {}, cache_fallback=True)
         name, username = self._resolve_peer_display(peer_id, prof)
@@ -881,10 +932,15 @@ class RelayBotService:
         status = peer["status"]
         peer_link = self.adblock._format_peer_link(peer_id, name, username)
         status_note = " | ✅ 白名单" if status == "trusted" else ""
-        hidden_note = "\n🔒 对方开启了转发隐私，请<b>回复此消息或上方转发</b>回信。" if is_hidden_forward else ""
+        target_note = " | 🎯 当前直发" if is_active_target else ""
+        hidden_note = (
+            "\n🔒 对方开启了转发隐私，请<b>直接发消息</b>或<b>回复此消息/上方转发</b>回信。"
+            if is_hidden_forward
+            else ""
+        )
         bio = str(prof.get("bio") or "").strip()
         bio_line = f"\n🪪 <b>简介</b>：{html.escape(bio[:120])}" if bio else ""
-        text = f"💬 <b>来自</b> {peer_link}{status_note}{bio_line}{hidden_note}"
+        text = f"💬 <b>来自</b> {peer_link}{status_note}{target_note}{bio_line}{hidden_note}"
         markup = {"inline_keyboard": [self._header_action_buttons(peer_id, status)]}
         sent = self._safe_send(self.owner_user_id, text, reply_markup=markup, disable_notification=True)
         card_mid = int((sent or {}).get("message_id") or 0)
@@ -975,7 +1031,7 @@ class RelayBotService:
 
         cat_label = CATEGORY_LABELS.get(verdict.category, verdict.category)
         text = (
-            f"🧐 <b>双向传话疑似骚扰提醒（已转发，可直接回复处理）</b>\n"
+            f"🧐 <b>双向传话疑似骚扰提醒（已转发，未切换直发对象，如需回信请直接回复）</b>\n"
             f"{self.adblock._format_peer_header(signals['sender_name'], signals['sender_username'], peer_id, signals['sender_bio'])}\n"
             f"🏷️ <b>类型</b>：{html.escape(cat_label)}（置信度 {int(verdict.confidence * 100)}%）\n"
             f"💡 <b>原因</b>：{html.escape(verdict.reason_zh)}\n"
@@ -1017,16 +1073,46 @@ class RelayBotService:
             if cmd in ("/ban", "/allow"):
                 self._handle_owner_status_cmd(cmd, rest.strip(), reply_to)
                 return
+            if cmd == "/clear":
+                self._set_active_peer_id(None)
+                self._safe_send(
+                    self.owner_user_id,
+                    "✅ 已取消当前默认直发对象。收到新的非广告消息或手动回复某条消息后会自动重新指向。",
+                    disable_notification=False,
+                )
+                return
+            if not (isinstance(reply_to, dict) and reply_to.get("message_id")):
+                self._safe_send(
+                    self.owner_user_id,
+                    "❓ 未识别的指令。可用指令：/status、/setwelcome、/ban、/allow、/clear。如确实要给对方发送以 / 开头的文本，请直接回复对方的消息。",
+                    disable_notification=False,
+                )
+                return
 
         if isinstance(reply_to, dict) and reply_to.get("message_id"):
             self._handle_owner_reply(msg_id, int(reply_to["message_id"]))
             return
 
-        self._safe_send(
-            self.owner_user_id,
-            "💡 请直接<b>回复</b>某条转发消息来回信给对方，或发送 /status 查看状态。",
-            disable_notification=False,
-        )
+        active_peer_id = self._get_active_peer_id()
+        if active_peer_id is None:
+            self._safe_send(
+                self.owner_user_id,
+                "💡 当前没有默认直发对象。收到非广告消息后会自动指向对方，也可直接<b>回复</b>某条转发消息回信，或发送 /status 查看状态。",
+                disable_notification=False,
+            )
+            return
+
+        peer = self.adblock.store.get_peer(self.owner_user_id, active_peer_id)
+        if peer["status"] == "blocked":
+            self._clear_active_peer_if_matches(active_peer_id)
+            self._safe_send(
+                self.owner_user_id,
+                "⚠️ 原默认直发对象已被拉黑，已自动取消指向。请等待新消息或直接<b>回复</b>某条转发消息来回信。",
+                disable_notification=False,
+            )
+            return
+
+        self._send_owner_message_to_peer(msg_id, active_peer_id, switch_active=False)
 
     def _send_status_card(self) -> None:
         store = self.adblock.store
@@ -1045,18 +1131,30 @@ class RelayBotService:
         else:
             ai_desc = f"系统默认（<code>{html.escape(self.adblock._default_model())}</code>）"
 
+        active_peer_id = self._get_active_peer_id()
+        if active_peer_id is not None and store.get_peer(uid, active_peer_id)["status"] == "blocked":
+            self._clear_active_peer_if_matches(active_peer_id)
+            active_peer_id = None
+        if active_peer_id is not None:
+            a_name, a_un = self._resolve_peer_display(active_peer_id)
+            active_desc = self.adblock._format_peer_link(active_peer_id, a_name, a_un)
+        else:
+            active_desc = "无（收到非广告消息或回复他人后自动指向）"
+
         un = str(self.bot_info.get("username") or "").strip()
         bot_label = f"@{html.escape(un)}" if un else "当前双向机器人"
         welcome = self._get_welcome_text()
         text = (
             f"📮 <b>双向传话与广告拦截状态</b>（{bot_label}）\n\n"
             f"• AI 通道：{ai_desc}\n"
+            f"• 当前直发对象：{active_desc}\n"
             f"• 共享白名单：<b>{st['trusted']}</b> | 共享黑名单：<b>{st['blocked']}</b>\n"
             f"• 共享放行词：内置流媒体 + <b>{len(user_kws)}</b> 个自定义词\n"
             f"• 累计拦截：<b>{st['deleted']}</b> 次 | 可疑提醒：<b>{st['flagged']}</b> 次\n"
             f"• 当前欢迎语：<code>{html.escape(welcome[:200])}</code>\n\n"
             "<b>用法说明</b>：\n"
-            "• 直接<b>回复</b>任意转发消息或发件人卡片，即可原样回信并自动加白\n"
+            "• 收到非广告消息会自动把默认直发对象指向对方，直接发文字/表情/文件等即可回信（可发 <code>/clear</code> 取消指向）\n"
+            "• 如需回复指定对象，直接<b>回复</b>对方的转发消息或发件人卡片，即可回信并自动切换默认直发对象（同时加白）\n"
             "• 回复消息发送 <code>/ban</code> 或 <code>/allow</code>（也可后跟数字 ID）快速拉黑/加白\n"
             "• 发送 <code>/setwelcome 文案</code> 修改陌生人 /start 欢迎语（<code>/setwelcome -</code> 恢复默认）"
         )
@@ -1118,6 +1216,7 @@ class RelayBotService:
         link = self.adblock._format_peer_link(target_id, name, username)
         if cmd == "/ban":
             store.set_peer_status(self.owner_user_id, target_id, "blocked", "cmd_ban")
+            self._clear_active_peer_if_matches(target_id)
             self._safe_send(
                 self.owner_user_id,
                 f"🚫 已将 {link} 加入共享黑名单，后续消息将静默拦截。",
@@ -1147,6 +1246,16 @@ class RelayBotService:
             return
 
         peer_id = int(mapping["peer_id"])
+        self._send_owner_message_to_peer(msg_id, peer_id, switch_active=True)
+
+    def _send_owner_message_to_peer(
+        self,
+        msg_id: int,
+        peer_id: int,
+        *,
+        switch_active: bool = False,
+    ) -> None:
+        store = self.adblock.store
         try:
             self.relay_tg.copy_message(peer_id, self.owner_user_id, msg_id)
         except TelegramAPIError as exc:
@@ -1168,8 +1277,20 @@ class RelayBotService:
         if peer["status"] != "trusted":
             store.set_peer_status(self.owner_user_id, peer_id, "trusted", "owner_replied")
             LOG.info("Relay auto-whitelisted peer %s (owner replied)", peer_id)
-        if not peer["profile"]:
-            self._get_peer_profile(peer_id, {}, cache_fallback=True)
+        prof = peer["profile"]
+        if not prof:
+            prof = self._get_peer_profile(peer_id, {}, cache_fallback=True)
+
+        if switch_active:
+            prev_active = self._set_active_peer_id(peer_id)
+            if prev_active is not None and prev_active != peer_id:
+                name, username = self._resolve_peer_display(peer_id, prof)
+                peer_link = self.adblock._format_peer_link(peer_id, name, username)
+                self._safe_send(
+                    self.owner_user_id,
+                    f"🎯 默认直发对象已切换为 {peer_link}（后续直接发消息将转发给 TA）",
+                    disable_notification=True,
+                )
 
         self.relay_tg.set_message_reaction(self.owner_user_id, msg_id, "👍")
 
@@ -1204,6 +1325,7 @@ class RelayBotService:
                 toast = "已加入白名单"
             elif action == "rly_banp":
                 store.set_peer_status(self.owner_user_id, peer_id, "blocked", "manual_ban")
+                self._clear_active_peer_if_matches(peer_id)
                 new_status = "blocked"
                 status_label = "🚫 已加入共享黑名单"
                 toast = "已加入黑名单"
@@ -1239,6 +1361,7 @@ class RelayBotService:
 
         if action == "rly_allow":
             store.set_peer_status(self.owner_user_id, peer_id, "trusted", "manual_allow")
+            self._set_active_peer_id(peer_id)
             resend_note = ""
             if entry["deleted"] and entry["deleted_msg_ids"]:
                 forwarded_any = False
@@ -1274,6 +1397,7 @@ class RelayBotService:
             toast = "已加白"
         elif action == "rly_ban":
             store.set_peer_status(self.owner_user_id, peer_id, "blocked", "manual_ban")
+            self._clear_active_peer_if_matches(peer_id)
             note = f"🚫 已将 {peer_link} 加入共享黑名单，后续发信将静默拦截。"
             follow_markup = {
                 "inline_keyboard": [[{"text": "↩️ 撤销拉黑", "callback_data": f"rly_reset:{entry_id}"}]]

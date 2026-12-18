@@ -3817,6 +3817,408 @@ class RelayBotTests(unittest.TestCase):
         self.assertEqual(captured, [sticker_bytes])
         self.assertEqual([f["orig_message_id"] for f in self.relay_tg.forwarded_messages], [8201])
 
+    def test_non_ad_sets_active_target_for_direct_text_and_sticker(self) -> None:
+        self.clf.verdict = Verdict("ham", 0.05, "normal", "正常打招呼", used_llm=True)
+        self.relay.handle_message(
+            {
+                "message_id": 8301,
+                "chat": {"id": 92101, "type": "private"},
+                "from": {"id": 92101, "first_name": "Object", "username": "obj_user"},
+                "text": "你好在吗",
+            }
+        )
+        self.assertEqual(len(self.relay_tg.forwarded_messages), 1)
+        header = self.relay_tg.sent_messages[-1]
+        self.assertIn("当前直发", header["text"])
+        self.assertIn("92101", header["text"])
+
+        # Owner sends plain text directly without reply_to_message -> routed to 92101 and auto-whitelisted
+        self.relay.handle_message(
+            {
+                "message_id": 8302,
+                "chat": {"id": 10001, "type": "private"},
+                "from": {"id": 10001, "first_name": "Cat"},
+                "text": "我在，直接说就好",
+            }
+        )
+        self.assertEqual(len(self.relay_tg.copied_messages), 1)
+        self.assertEqual(self.relay_tg.copied_messages[0]["chat_id"], 92101)
+        self.assertEqual(self.relay_tg.copied_messages[0]["orig_message_id"], 8302)
+        self.assertEqual(self.relay_tg.reactions[-1], (10001, 8302, "👍"))
+        self.assertEqual(self.store.get_peer(10001, 92101)["status"], "trusted")
+
+        # Another trusted peer sends a sticker -> active target switches to 92102 -> direct sticker works
+        self.store.set_peer_status(10001, 92102, "trusted", "manual_allow")
+        self.relay.handle_message(
+            {
+                "message_id": 8303,
+                "chat": {"id": 92102, "type": "private"},
+                "from": {"id": 92102, "first_name": "TrustedFriend"},
+                "sticker": {"file_id": "st_in", "file_size": 1200},
+            }
+        )
+        self.assertIn("当前直发", self.relay_tg.sent_messages[-1]["text"])
+        self.assertIn("92102", self.relay_tg.sent_messages[-1]["text"])
+
+        self.relay.handle_message(
+            {
+                "message_id": 8304,
+                "chat": {"id": 10001, "type": "private"},
+                "from": {"id": 10001, "first_name": "Cat"},
+                "sticker": {"file_id": "st_out", "file_size": 1500},
+            }
+        )
+        self.assertEqual(len(self.relay_tg.copied_messages), 2)
+        self.assertEqual(self.relay_tg.copied_messages[-1]["chat_id"], 92102)
+        self.assertEqual(self.relay_tg.copied_messages[-1]["orig_message_id"], 8304)
+        self.assertEqual(self.relay_tg.reactions[-1], (10001, 8304, "👍"))
+
+    def test_spam_and_suspicious_do_not_hijack_active_target(self) -> None:
+        self.clf.verdict = Verdict("ham", 0.05, "normal", "正常咨询", used_llm=True)
+        self.relay.handle_message(
+            {
+                "message_id": 8311,
+                "chat": {"id": 92111, "type": "private"},
+                "from": {"id": 92111, "first_name": "GoodOne"},
+                "text": "想问个问题",
+            }
+        )
+        self.assertEqual(self.relay._get_active_peer_id(), 92111)
+
+        # Spam sender is blocked and must NOT overwrite active target
+        self.clf.verdict = Verdict("spam", 0.96, "promo_ad", "推销引流", used_llm=True)
+        self.relay.handle_message(
+            {
+                "message_id": 8312,
+                "chat": {"id": 92112, "type": "private"},
+                "from": {"id": 92112, "first_name": "SpamTwo"},
+                "text": "接代发兼职日赚 @bad_spam",
+            }
+        )
+        self.assertEqual(self.relay._get_active_peer_id(), 92111)
+        self.relay.handle_message(
+            {
+                "message_id": 8313,
+                "chat": {"id": 10001, "type": "private"},
+                "from": {"id": 10001, "first_name": "Cat"},
+                "text": "回 GoodOne",
+            }
+        )
+        self.assertEqual(self.relay_tg.copied_messages[-1]["chat_id"], 92111)
+
+        # Suspicious sender is forwarded without switching active target
+        self.clf.verdict = Verdict("suspicious", 0.68, "pig_butchering_bait", "可疑搭讪", used_llm=True)
+        self.relay.handle_message(
+            {
+                "message_id": 8314,
+                "chat": {"id": 92113, "type": "private"},
+                "from": {"id": 92113, "first_name": "SuspectThree"},
+                "text": "你好，认识一下吗",
+            }
+        )
+        self.assertEqual(self.relay_tg.forwarded_messages[-1]["from_chat_id"], 92113)
+        self.assertIn("未切换直发对象", self.relay_tg.sent_messages[-1]["text"])
+        self.assertEqual(self.relay._get_active_peer_id(), 92111)
+
+        self.relay.handle_message(
+            {
+                "message_id": 8315,
+                "chat": {"id": 10001, "type": "private"},
+                "from": {"id": 10001, "first_name": "Cat"},
+                "text": "继续发给 GoodOne",
+            }
+        )
+        self.assertEqual(self.relay_tg.copied_messages[-1]["chat_id"], 92111)
+        self.assertEqual(self.store.get_peer(10001, 92113)["status"], "unknown")
+
+    def test_explicit_reply_switches_active_target_and_persists_across_restart(self) -> None:
+        self.clf.verdict = Verdict("ham", 0.05, "normal", "正常消息", used_llm=True)
+        self.relay.handle_message(
+            {
+                "message_id": 8321,
+                "chat": {"id": 92121, "type": "private"},
+                "from": {"id": 92121, "first_name": "Alice"},
+                "text": "Alice 的消息",
+            }
+        )
+        fwd_alice = self.relay_tg.forwarded_messages[-1]["message_id"]
+
+        self.relay.handle_message(
+            {
+                "message_id": 8322,
+                "chat": {"id": 92122, "type": "private"},
+                "from": {"id": 92122, "first_name": "Bob"},
+                "text": "Bob 的消息",
+            }
+        )
+        self.assertEqual(self.relay._get_active_peer_id(), 92122)
+
+        # Explicit reply to Alice switches active target back to Alice with silent notice
+        sent_before = len(self.relay_tg.sent_messages)
+        self.relay.handle_message(
+            {
+                "message_id": 8323,
+                "chat": {"id": 10001, "type": "private"},
+                "from": {"id": 10001, "first_name": "Cat"},
+                "reply_to_message": {"message_id": fwd_alice},
+                "text": "回复 Alice",
+            }
+        )
+        self.assertEqual(self.relay_tg.copied_messages[-1]["chat_id"], 92121)
+        self.assertEqual(len(self.relay_tg.sent_messages), sent_before + 1)
+        notice = self.relay_tg.sent_messages[-1]
+        self.assertIn("默认直发对象已切换为", notice["text"])
+        self.assertIn("92121", notice["text"])
+        self.assertTrue(notice["disable_notification"])
+
+        # Replying to Alice again does NOT emit duplicate switch notice
+        self.relay.handle_message(
+            {
+                "message_id": 8324,
+                "chat": {"id": 10001, "type": "private"},
+                "from": {"id": 10001, "first_name": "Cat"},
+                "reply_to_message": {"message_id": fwd_alice},
+                "text": "补充一句",
+            }
+        )
+        self.assertEqual(len(self.relay_tg.sent_messages), sent_before + 1)
+
+        # Direct send after switch goes to Alice, and survives RelayBotService restart
+        restarted = RelayBotService(self.svc, self.relay_tg, owner_user_id=10001)
+        restarted.bot_info = self.relay_tg.get_me()
+        restarted.handle_message(
+            {
+                "message_id": 8325,
+                "chat": {"id": 10001, "type": "private"},
+                "from": {"id": 10001, "first_name": "Cat"},
+                "text": "重启后直发 Alice",
+            }
+        )
+        self.assertEqual(self.relay_tg.copied_messages[-1]["chat_id"], 92121)
+        self.assertEqual(self.relay_tg.copied_messages[-1]["orig_message_id"], 8325)
+
+        # When Bob later sends a new message while active was Alice (even though _last_relayed_peer_id was Bob),
+        # active_changed=True forces a fresh header card showing Bob as 当前直发.
+        sent_before_bob = len(self.relay_tg.sent_messages)
+        self.relay.handle_message(
+            {
+                "message_id": 8326,
+                "chat": {"id": 92122, "type": "private"},
+                "from": {"id": 92122, "first_name": "Bob"},
+                "text": "Bob 第二条",
+            }
+        )
+        self.assertEqual(self.relay._get_active_peer_id(), 92122)
+        self.assertEqual(len(self.relay_tg.sent_messages), sent_before_bob + 1)
+        self.assertIn("92122", self.relay_tg.sent_messages[-1]["text"])
+        self.assertIn("当前直发", self.relay_tg.sent_messages[-1]["text"])
+
+    def test_active_target_ban_unknown_slash_clear_status_and_rly_allow(self) -> None:
+        # 1. No active peer -> prompt without copying
+        self.relay.handle_message(
+            {
+                "message_id": 8331,
+                "chat": {"id": 10001, "type": "private"},
+                "from": {"id": 10001, "first_name": "Cat"},
+                "text": "没有对象时的消息",
+            }
+        )
+        self.assertEqual(self.relay_tg.copied_messages, [])
+        self.assertIn("当前没有默认直发对象", self.relay_tg.sent_messages[-1]["text"])
+
+        # 2. Normal incoming message sets active peer -> unknown /cmd without reply is NOT forwarded
+        self.clf.verdict = Verdict("ham", 0.05, "normal", "正常", used_llm=True)
+        self.relay.handle_message(
+            {
+                "message_id": 8332,
+                "chat": {"id": 92131, "type": "private"},
+                "from": {"id": 92131, "first_name": "UserA"},
+                "text": "你好",
+            }
+        )
+        fwd_a = self.relay_tg.forwarded_messages[-1]["message_id"]
+        self.relay.handle_message(
+            {
+                "message_id": 8333,
+                "chat": {"id": 10001, "type": "private"},
+                "from": {"id": 10001, "first_name": "Cat"},
+                "text": "/unknowncmd arg",
+            }
+        )
+        self.assertEqual(self.relay_tg.copied_messages, [])
+        self.assertIn("未识别的指令", self.relay_tg.sent_messages[-1]["text"])
+
+        # Explicit reply with unknown /cmd IS forwarded to peer
+        self.relay.handle_message(
+            {
+                "message_id": 8334,
+                "chat": {"id": 10001, "type": "private"},
+                "from": {"id": 10001, "first_name": "Cat"},
+                "reply_to_message": {"message_id": fwd_a},
+                "text": "/customtext",
+            }
+        )
+        self.assertEqual(len(self.relay_tg.copied_messages), 1)
+        self.assertEqual(self.relay_tg.copied_messages[-1]["chat_id"], 92131)
+
+        # 3. /status shows active target, /clear clears it
+        self.relay.handle_message(
+            {"message_id": 8335, "chat": {"id": 10001, "type": "private"}, "from": {"id": 10001}, "text": "/status"}
+        )
+        self.assertIn("当前直发对象", self.relay_tg.sent_messages[-1]["text"])
+        self.assertIn("92131", self.relay_tg.sent_messages[-1]["text"])
+
+        self.relay.handle_message(
+            {"message_id": 8336, "chat": {"id": 10001, "type": "private"}, "from": {"id": 10001}, "text": "/clear"}
+        )
+        self.assertIn("已取消当前默认直发对象", self.relay_tg.sent_messages[-1]["text"])
+        self.assertIsNone(self.relay._get_active_peer_id())
+
+        self.relay.handle_message(
+            {"message_id": 8337, "chat": {"id": 10001, "type": "private"}, "from": {"id": 10001}, "text": "/status"}
+        )
+        self.assertIn("无（收到非广告消息或回复他人后自动指向）", self.relay_tg.sent_messages[-1]["text"])
+
+        # 4. /ban clears active target; rly_banp clears active target; cross-bot ban blocks direct send
+        self.relay.handle_message(
+            {
+                "message_id": 8338,
+                "chat": {"id": 92132, "type": "private"},
+                "from": {"id": 92132, "first_name": "BanViaCmd"},
+                "text": "hi",
+            }
+        )
+        self.assertEqual(self.relay._get_active_peer_id(), 92132)
+        self.relay.handle_message(
+            {
+                "message_id": 8339,
+                "chat": {"id": 10001, "type": "private"},
+                "from": {"id": 10001},
+                "text": "/ban 92132",
+            }
+        )
+        self.assertIsNone(self.relay._get_active_peer_id())
+
+        self.relay.handle_message(
+            {
+                "message_id": 8340,
+                "chat": {"id": 92133, "type": "private"},
+                "from": {"id": 92133, "first_name": "BanViaBtn"},
+                "text": "hi",
+            }
+        )
+        card_mid = self.relay_tg.sent_messages[-1]["message_id"]
+        self.relay.handle_callback_query(
+            {
+                "id": "cb_banp_active",
+                "from": {"id": 10001},
+                "data": "rly_banp:92133",
+                "message": {"chat": {"id": 10001}, "message_id": card_mid},
+            }
+        )
+        self.assertIsNone(self.relay._get_active_peer_id())
+
+        self.relay.handle_message(
+            {
+                "message_id": 8341,
+                "chat": {"id": 92134, "type": "private"},
+                "from": {"id": 92134, "first_name": "CrossBotBan"},
+                "text": "hi",
+            }
+        )
+        self.assertEqual(self.relay._get_active_peer_id(), 92134)
+        self.store.set_peer_status(10001, 92134, "blocked", "biz_ban")
+        copied_before = len(self.relay_tg.copied_messages)
+        self.relay.handle_message(
+            {
+                "message_id": 8342,
+                "chat": {"id": 10001, "type": "private"},
+                "from": {"id": 10001},
+                "text": "尝试发给已跨端拉黑对象",
+            }
+        )
+        self.assertEqual(len(self.relay_tg.copied_messages), copied_before)
+        self.assertIsNone(self.relay._get_active_peer_id())
+        self.assertEqual(self.store.get_peer(10001, 92134)["status"], "blocked")
+        self.assertIn("已被拉黑", self.relay_tg.sent_messages[-1]["text"])
+
+        # 5. False-positive rly_allow points active target to unblocked peer
+        self.clf.verdict = Verdict("spam", 0.94, "promo_ad", "误判", used_llm=True)
+        self.relay.handle_message(
+            {
+                "message_id": 8343,
+                "chat": {"id": 92135, "type": "private"},
+                "from": {"id": 92135, "first_name": "FalsePos"},
+                "text": "误拦消息",
+            }
+        )
+        eid = self.store.list_recent_recycle(10001)[0]["id"]
+        rcard_mid = self.relay_tg.sent_messages[-1]["message_id"]
+        self.relay.handle_callback_query(
+            {
+                "id": "cb_allow_active",
+                "from": {"id": 10001},
+                "data": f"rly_allow:{eid}",
+                "message": {"chat": {"id": 10001}, "message_id": rcard_mid},
+            }
+        )
+        self.assertEqual(self.relay._get_active_peer_id(), 92135)
+        self.relay.handle_message(
+            {
+                "message_id": 8344,
+                "chat": {"id": 10001, "type": "private"},
+                "from": {"id": 10001},
+                "text": "误拦恢复后直接发",
+            }
+        )
+        self.assertEqual(self.relay_tg.copied_messages[-1]["chat_id"], 92135)
+
+    def test_active_target_multi_bot_isolation(self) -> None:
+        self.clf.verdict = Verdict("ham", 0.05, "normal", "正常", used_llm=True)
+        bot1_tg = FakeRelayTG(username="r1_iso_bot", bot_id=999100)
+        bot2_tg = FakeRelayTG(username="r2_iso_bot", bot_id=999101)
+        relay1 = RelayBotService(self.svc, bot1_tg, owner_user_id=10001)
+        relay2 = RelayBotService(self.svc, bot2_tg, owner_user_id=10001)
+        relay1.bot_info = bot1_tg.get_me()
+        relay2.bot_info = bot2_tg.get_me()
+
+        relay1.handle_message(
+            {
+                "message_id": 8401,
+                "chat": {"id": 93001, "type": "private"},
+                "from": {"id": 93001, "first_name": "GuestOne"},
+                "text": "找一号机器人",
+            }
+        )
+        relay2.handle_message(
+            {
+                "message_id": 8402,
+                "chat": {"id": 93002, "type": "private"},
+                "from": {"id": 93002, "first_name": "GuestTwo"},
+                "text": "找二号机器人",
+            }
+        )
+        self.assertEqual(relay1._get_active_peer_id(), 93001)
+        self.assertEqual(relay2._get_active_peer_id(), 93002)
+
+        relay1.handle_message(
+            {
+                "message_id": 8411,
+                "chat": {"id": 10001, "type": "private"},
+                "from": {"id": 10001},
+                "text": "给一号对象的直发",
+            }
+        )
+        relay2.handle_message(
+            {
+                "message_id": 8412,
+                "chat": {"id": 10001, "type": "private"},
+                "from": {"id": 10001},
+                "text": "给二号对象的直发",
+            }
+        )
+        self.assertEqual([c["chat_id"] for c in bot1_tg.copied_messages], [93001])
+        self.assertEqual([c["chat_id"] for c in bot2_tg.copied_messages], [93002])
 
 
 if __name__ == "__main__":

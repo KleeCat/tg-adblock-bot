@@ -79,6 +79,6 @@ python3 main.py
 在 `.env` 中配置 `RELAY_BOT_TOKEN`（以及可选的 `RELAY_OWNER_USER_ID`、`RELAY_WELCOME_TEXT`、`RELAY_SHARE_ADMIN_KEY`）后，主程序会在独立守护线程中一并启动双向传话机器人：
 
 - **事前拦截**：陌生人消息先过相同的三层拦截流水线；高置信度广告直接丢进回收站并自动拉黑，不转发打扰主人。
-- **名单与配置打通**：共享同一份 SQLite 白/黑名单、自定义放行词（`/keywords`）与 API 配置（`/apikey`）；主人在双向传话内**回复**任意转发消息即可原样回信并自动加白。
+- **名单与配置打通**：共享同一份 SQLite 白/黑名单、自定义放行词（`/keywords`）与 API 配置（`/apikey`）；收到非广告消息会自动将默认直发对象指向对方（直接发文字/表情/文件即可回信），也可**回复**任意转发消息或发件人卡片显式回信并切换默认直发对象（同时自动加白）。
 - **多号并行与自助接入**：除了在 `.env` 配置 `RELAY_BOT_TOKEN_2`、`RELAY_OWNER_USER_ID_2`、`RELAY_WELCOME_TEXT_2`、`RELAY_SHARE_ADMIN_KEY_2=1`（以此类推 `_3`、`_4`）外，已授权用户在主机器人控制台点击 **📮 双向传话** 或发送 `/relay`、`/addrelay` 也可自助绑定自己的双向 Bot Token（每人最多 3 个，绑定前提示先在 `@BotFather` 执行 **Revoke current token**），提交后自动删除明文 Token 消息并热启动上线；管理员移除用户时自动下线其名下双向机器人。
-- **双向 Bot 管理员指令**：`/status`、`/setwelcome [文案|-]`、`/ban [ID]`（支持回复消息）、`/allow [ID]`（支持回复消息）。
+- **双向 Bot 管理员指令**：`/status`、`/setwelcome [文案|-]`、`/ban [ID]`（支持回复消息）、`/allow [ID]`（支持回复消息）、`/clear`（取消当前默认直发对象）。
