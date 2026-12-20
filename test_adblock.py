@@ -2892,7 +2892,7 @@ class RelayBotTests(unittest.TestCase):
         self.assertEqual(len(self.relay_tg.copied_messages), 1)
         self.assertEqual(self.relay_tg.copied_messages[0]["chat_id"], 40002)
         self.assertEqual(self.relay_tg.copied_messages[0]["orig_message_id"], 411)
-        self.assertEqual(self.relay_tg.reactions, [(10001, 411, "👍")])
+        self.assertEqual(self.relay_tg.reactions, [])
         self.assertEqual(self.store.get_peer(10001, 40002)["status"], "trusted")
 
         # Subsequent ad-looking messages from 40002 pass with 0 LLM calls in BOTH Relay & Business
@@ -3844,7 +3844,7 @@ class RelayBotTests(unittest.TestCase):
         self.assertEqual(len(self.relay_tg.copied_messages), 1)
         self.assertEqual(self.relay_tg.copied_messages[0]["chat_id"], 92101)
         self.assertEqual(self.relay_tg.copied_messages[0]["orig_message_id"], 8302)
-        self.assertEqual(self.relay_tg.reactions[-1], (10001, 8302, "👍"))
+        self.assertEqual(self.relay_tg.reactions, [])
         self.assertEqual(self.store.get_peer(10001, 92101)["status"], "trusted")
 
         # Another trusted peer sends a sticker -> active target switches to 92102 -> direct sticker works
@@ -3871,7 +3871,7 @@ class RelayBotTests(unittest.TestCase):
         self.assertEqual(len(self.relay_tg.copied_messages), 2)
         self.assertEqual(self.relay_tg.copied_messages[-1]["chat_id"], 92102)
         self.assertEqual(self.relay_tg.copied_messages[-1]["orig_message_id"], 8304)
-        self.assertEqual(self.relay_tg.reactions[-1], (10001, 8304, "👍"))
+        self.assertEqual(self.relay_tg.reactions, [])
 
     def test_spam_and_suspicious_do_not_hijack_active_target(self) -> None:
         self.clf.verdict = Verdict("ham", 0.05, "normal", "正常咨询", used_llm=True)

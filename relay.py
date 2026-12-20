@@ -1485,8 +1485,6 @@ class RelayBotService:
                     disable_notification=True,
                 )
 
-        self.relay_tg.set_message_reaction(self.owner_user_id, msg_id, "👍")
-
     def handle_callback_query(self, cb: dict[str, Any]) -> None:
         cb_id = str(cb["id"])
         uid = int((cb.get("from") or {}).get("id") or 0)
