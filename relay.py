@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import html
 import logging
+import os
 import re
 import threading
 import time
@@ -2169,6 +2170,11 @@ class RelayManager:
         main_bid = int(self.adblock.bot_info.get("id") or 0)
         if resolved_bot_id and main_bid and resolved_bot_id == main_bid:
             return False, "不能绑定当前广告拦截主机器人本身作为双向机器人。"
+        # A cloud relay remains registered with the anti-spam service, but it
+        # must never bootstrap polling, which would delete its cloud webhook.
+        cloud = str(resolved_bot_id) == os.environ.get("RELAY_SERVERLESS_BOT_ID", "")
+        if cloud and source != "env":
+            return False, "该机器人由云端接收消息，不能在面板重复绑定。"
 
         init_un = ""
         if preverified_me:
@@ -2202,12 +2208,13 @@ class RelayManager:
 
             def _run_entry(ent: _ManagedRelay, tg_client: Any) -> None:
                 try:
-                    run_relay_loop(
-                        tg_client,
-                        ent.service,
-                        stop_check=lambda: self._global_stop.is_set() or ent.stop_event.is_set(),
-                        poll_timeout=self.poll_timeout,
-                    )
+                    def stopping() -> bool:
+                        return self._global_stop.is_set() or ent.stop_event.is_set()
+                    if cloud:
+                        from cloud_backend import run_backend
+                        run_backend(ent.service, ent.bot_id, stopping)
+                    else:
+                        run_relay_loop(tg_client, ent.service, stop_check=stopping, poll_timeout=self.poll_timeout)
                 finally:
                     runtime_un = str(ent.service.bot_info.get("username") or "").lstrip("@").strip()
                     to_unreg: list[str] = []

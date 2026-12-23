@@ -1,0 +1,6 @@
+{
+  "id": 1234567890,
+  "username": "ExampleRelayBot",
+  "directory": "/opt/example-relay",
+  "endpoint": "https://relay.example.invalid/v1/relay"
+}

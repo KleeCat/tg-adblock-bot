@@ -2405,6 +2405,9 @@ class AdBlockService:
             _retry_prompt("❌ 不能把当前广告拦截主机器人本身当成双向传话机器人绑定，请使用另一个 Bot Token。")
             return
 
+        if str(token_bot_id) == os.environ.get("RELAY_SERVERLESS_BOT_ID", ""):
+            _retry_prompt("该机器人由云端接收消息，不能在面板重复绑定。")
+            return
         if self.relay_manager is not None:
             live_entry = self.relay_manager.get_bot_entry(token_bot_id)
             if live_entry is not None:

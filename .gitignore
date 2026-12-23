@@ -10,3 +10,15 @@ runtime-data/
 *.bak
 .DS_Store
 Thumbs.db
+serverless/private/
+serverless/.tgcloud/
+serverless/node_modules/
+serverless/.env*
+serverless/*.protected
+/relay-cloud.json
+/serverless/tgcloud/lib/target.js
+/serverless/ops/Bind-Official.ps1
+/serverless/ops/Invoke-Official.ps1
+/serverless/ops/*.service
+/serverless/ops/*.conf
+/serverless/ops/relay-cloud-renew
