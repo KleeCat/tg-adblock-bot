@@ -1,8 +1,8 @@
 """Telegram Business direct-connected private-chat ad blocker & recycle bin."""
 from __future__ import annotations
 
-from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import html
 import json
@@ -17,20 +17,24 @@ import time
 import urllib.error
 from typing import Any
 
-from db import LIMIT_BYOK_ONLY, Store
+from db import LIMIT_BYOK_ONLY, MAX_CONTENT_SUMMARY_CHARS, Store
 from detector import (
     DEFAULT_STREAMING_DISPLAY_LABELS,
     LLMResponseParseError,
     OpenAIClassifier,
     Verdict,
+    alert_only,
     apply_post_llm_guardrails,
     build_snippet,
+    content_fingerprint,
     extract_signals,
     fast_rule_check,
+    is_service_message,
     mask_api_key,
     normalize_reasoning_effort,
     validate_base_url,
 )
+from dispatch import KeyedLocks, KeyedSerialExecutor, RecentValues
 from tg_api import TelegramAPIError, TelegramClient
 
 LOG = logging.getLogger("tg-adblock")
@@ -107,6 +111,16 @@ AUTO_DETECT_FALLBACK_MODELS = ("gpt-4o-mini", "gpt-5-mini", "gpt-4.1-mini", "dee
 _TG_USER_LINK_RE = re.compile(r'<a href="tg://user\?id=-?\d+">(.*?)</a>')
 _CN_TZ = timezone(timedelta(hours=8))
 MAX_USER_RELAY_BOTS = 3
+MAX_PARALLEL_LLM_CALLS = 12
+MAX_PARALLEL_LLM_CALLS_PER_OWNER = 4
+_OUTREACH_NOTE = "你名下曾先发消息给 TA，仅提醒"
+# Greeting and away messages, and answers by chat bots, follow the stranger's message within seconds.
+AUTOMATIC_ANSWER_WINDOW_SEC = 120
+LLM_SLOT_WAIT_SEC = 60.0  # longer than one classification may take
+DELETE_RETRY_WAIT_SEC = 5.0  # flood wait accepted before a deletion is reported as failed
+MAX_DEFERRED_SENDS = 50
+MAX_DEFERRED_WAIT_SEC = 120.0
+RELAY_STOP_TIMEOUT_SEC = 25.0  # must outlast one relay long poll (10s) plus flushing held messages
 
 
 def _today_key() -> str:
@@ -118,6 +132,26 @@ def _short_label(text: str, max_len: int = 9) -> str:
     if len(clean) <= max_len:
         return clean
     return clean[: max_len - 1] + "…"
+
+
+def compose_archive(prior_context: list[str], current: str, limit: int = MAX_CONTENT_SUMMARY_CHARS) -> str:
+    """Join messages for the recycle bin. The judged message comes first in priority; oldest context goes first."""
+    kept = [current[:limit]]
+    used = len(kept[0])
+    for older in reversed(prior_context):
+        used += len(older) + 1
+        if used > limit:
+            break
+        kept.append(older)
+    return "\n".join(reversed(kept))
+
+
+def clip_middle(text: str, limit: int) -> str:
+    """Shorten for display while keeping both ends, because the judged message sits at the end."""
+    if len(text) <= limit:
+        return text
+    head = limit // 3
+    return f"{text[:head]}\n…（中间省略）…\n{text[-(limit - head):]}"
 
 
 def load_dotenv(dotenv_path: Path) -> None:
@@ -132,6 +166,19 @@ def load_dotenv(dotenv_path: Path) -> None:
         val = v.strip().strip("'").strip('"')
         if key and key not in os.environ:
             os.environ[key] = val
+
+
+def _is_automatic(msg: dict[str, Any]) -> bool:
+    """Greeting, away or scheduled message, or one sent by a bot on the owner's behalf."""
+    return bool(msg.get("is_from_offline") or msg.get("sender_business_bot"))
+
+
+def _sent_at(msg: dict[str, Any]) -> int:
+    return int(msg.get("date") or time.time())
+
+
+class NoFreeLLMSlot(Exception):
+    """The model was never asked: too many reviews at once. Says nothing about anybody's API key."""
 
 
 class AdBlockService:
@@ -174,6 +221,49 @@ class AdBlockService:
         self._model_list_cache: dict[int, tuple[float, list[str]]] = {}
         self._last_key_err_notified: dict[int, float] = {}
         self._last_byok_req_notified: dict[int, float] = {}
+        self.review_locks = KeyedLocks()
+        self._keywords_lock = threading.RLock()
+        self._reviewed_content = RecentValues(5000)
+        self._llm_cond = threading.Condition()
+        self._llm_running: dict[int, int] = {}  # owner -> model calls in progress
+        self._llm_waiting: dict[int, int] = {}  # owner -> reviews waiting for a slot
+        self._last_busy_notified: dict[int, float] = {}
+        self._unrecorded_incoming = RecentValues(2000)  # (connection, chat) -> date of a message not in the database
+        self._ban_questions = RecentValues(2000)  # (owner, peer) -> status_rev of the ban last asked about
+        self._deferred_sends = 0
+
+    @contextmanager
+    def llm_slot(self, owner_id: int) -> Iterator[None]:
+        """Bound parallel model calls. An owner above the per-owner share yields to owners below it."""
+        running, waiting = self._llm_running, self._llm_waiting
+
+        def _change(counts: dict[int, int], by: int) -> None:
+            counts[owner_id] = counts.get(owner_id, 0) + by
+            if counts[owner_id] <= 0:
+                del counts[owner_id]
+
+        def _free() -> bool:
+            if sum(running.values()) >= MAX_PARALLEL_LLM_CALLS:
+                return False
+            return running.get(owner_id, 0) < MAX_PARALLEL_LLM_CALLS_PER_OWNER or not any(
+                other != owner_id and running.get(other, 0) < MAX_PARALLEL_LLM_CALLS_PER_OWNER for other in waiting
+            )
+
+        with self._llm_cond:
+            _change(waiting, 1)
+            try:
+                if not self._llm_cond.wait_for(_free, LLM_SLOT_WAIT_SEC):
+                    raise NoFreeLLMSlot("no free LLM slot")
+                _change(running, 1)
+            finally:
+                _change(waiting, -1)
+                self._llm_cond.notify_all()
+        try:
+            yield
+        finally:
+            with self._llm_cond:
+                _change(running, -1)
+                self._llm_cond.notify_all()
 
     def register_relay_bot(self, owner_user_id: int, username: str | None) -> None:
         clean_un = str(username or "").lstrip("@").strip()
@@ -298,6 +388,10 @@ class AdBlockService:
         return clean
 
     def _add_user_keywords(self, owner_id: int, raw_text: str) -> tuple[list[str], list[str]]:
+        with self._keywords_lock:
+            return self._add_user_keywords_locked(owner_id, raw_text)
+
+    def _add_user_keywords_locked(self, owner_id: int, raw_text: str) -> tuple[list[str], list[str]]:
         existing = self._get_user_keywords(owner_id)
         seen = {k.lower() for k in existing}
         tokens = [t.strip()[:32] for t in re.split(r"[\s,，、;；\n]+", raw_text or "") if t.strip()]
@@ -313,11 +407,12 @@ class AdBlockService:
         return added, updated
 
     def _remove_user_keywords(self, owner_id: int, raw_text: str) -> tuple[list[str], list[str]]:
-        existing = self._get_user_keywords(owner_id)
         targets = {t.strip().lower() for t in re.split(r"[\s,，、;；\n]+", raw_text or "") if t.strip()}
-        removed = [k for k in existing if k.lower() in targets]
-        kept = [k for k in existing if k.lower() not in targets]
-        updated = self._set_user_keywords(owner_id, kept) if removed else existing
+        with self._keywords_lock:
+            existing = self._get_user_keywords(owner_id)
+            removed = [k for k in existing if k.lower() in targets]
+            kept = [k for k in existing if k.lower() not in targets]
+            updated = self._set_user_keywords(owner_id, kept) if removed else existing
         return removed, updated
 
     def _shares_admin_key(self, user_id: int) -> bool:
@@ -426,14 +521,26 @@ class AdBlockService:
         with self._state_lock:
             self._model_list_cache.pop(uid, None)
 
-    def _notify_byok_required(self, owner_id: int, owner_chat_id: int) -> None:
+    def _reserve_notice(self, sent_at: dict[int, float], owner_id: int) -> bool:
+        """At most one notice per hour and owner."""
         now = time.monotonic()
         with self._state_lock:
-            last = self._last_byok_req_notified.get(owner_id, 0.0)
-            if now - last < 3600.0:
-                return
-            self._last_byok_req_notified[owner_id] = now
-        self._safe_send(
+            last = sent_at.get(owner_id)  # monotonic time starts at boot, so 0.0 would mean "just sent"
+            if last is not None and now - last < 3600.0:
+                return False
+            sent_at[owner_id] = now
+            return True
+
+    def _release_notice(self, sent_at: dict[int, float], owner_id: int) -> None:
+        """The notice did not get through: allow another attempt in a minute."""
+        with self._state_lock:
+            if owner_id in sent_at:
+                sent_at[owner_id] = time.monotonic() - 3540.0
+
+    def _notify_byok_required(self, owner_id: int, owner_chat_id: int) -> None:
+        if not self._reserve_notice(self._last_byok_req_notified, owner_id):
+            return
+        sent = self._safe_send(
             owner_chat_id,
             "🔑 <b>尚未配置自有 API Key，AI 精判未启动</b>\n\n"
             "• 你的账号当前为「仅限自有 Key」模式，刚收到一条需要 AI 精判的陌生人消息已跳过处理（免费特征快筛仍正常生效）。\n"
@@ -441,6 +548,21 @@ class AdBlockService:
             reply_markup={"inline_keyboard": [[{"text": "🔑 立即配置 API Key", "callback_data": "nav:apikey"}]]},
             disable_notification=False,
         )
+        if not sent:
+            self._release_notice(self._last_byok_req_notified, owner_id)
+
+    def notify_reviews_skipped(self, owner_id: int, owner_chat_id: int) -> None:
+        if not self._reserve_notice(self._last_busy_notified, owner_id):
+            return
+        sent = self._safe_send(
+            owner_chat_id,
+            "⏳ <b>同时等待 AI 精判的消息过多</b>\n\n"
+            "• 有陌生人消息排队超时，未经 AI 审核即保留或转发，请自行留意。\n"
+            "• 这不是 API Key 故障；若经常出现，可换用响应更快的模型或调低思考强度（每小时最多提醒一次）。",
+            disable_notification=False,
+        )
+        if not sent:
+            self._release_notice(self._last_busy_notified, owner_id)
 
     def _notify_byok_runtime_error(
         self,
@@ -450,12 +572,8 @@ class AdBlockService:
         *,
         is_parse_error: bool = False,
     ) -> None:
-        now = time.monotonic()
-        with self._state_lock:
-            last = self._last_key_err_notified.get(owner_id, 0.0)
-            if now - last < 3600.0:
-                return
-            self._last_key_err_notified[owner_id] = now
+        if not self._reserve_notice(self._last_key_err_notified, owner_id):
+            return
         if is_parse_error:
             body_text = (
                 "⚠️ <b>AI 模型返回解析异常（非密钥故障）</b>\n\n"
@@ -475,12 +593,14 @@ class AdBlockService:
                 "• 为保护额度隔离，系统不会自动切换至默认通道，本次陌生人消息未能执行 AI 精判。\n"
                 f"• 请点下方按钮{clear_hint}（每小时最多提醒一次）。"
             )
-        self._safe_send(
+        sent = self._safe_send(
             owner_chat_id,
             body_text,
             reply_markup={"inline_keyboard": [[{"text": "🔑 打开 API 配置", "callback_data": "nav:apikey"}]]},
             disable_notification=False,
         )
+        if not sent:
+            self._release_notice(self._last_key_err_notified, owner_id)
 
     @staticmethod
     def _parse_apikey_input(raw_text: str) -> tuple[str, str, str] | None:
@@ -579,7 +699,10 @@ class AdBlockService:
         except Exception as exc:
             LOG.debug("getChat(%s) failed: %s", peer_id, exc)
             if cache_fallback:
-                self.store.cache_peer_profile(owner_id, peer_id, fallback)
+                if peer["profile"]:
+                    return peer["profile"]  # for display an old profile beats a bare ID
+                # Without a bio this must not pass for a real profile: reviews should look it up again soon.
+                self.store.cache_peer_profile(owner_id, peer_id, fallback, age_sec=21600 - 60)
             return fallback
 
     def _resolve_peer_display(
@@ -646,7 +769,7 @@ class AdBlockService:
             self._safe_send(
                 chat_id,
                 "✅ <b>聊天自动化私聊广告拦截已启用</b>\n\n"
-                "• 你主动发过消息的联系人会自动加入白名单\n"
+                "• 你亲自发过消息的联系人会自动加入白名单（欢迎语、离开、定时和机器人代发的消息不算）\n"
                 "• 陌生人冷启动广告将自动秒删并静默归档到此处回收站\n"
                 "• 发送 /status 查看状态，发送 /recent 查看最近拦截记录",
                 reply_markup={"inline_keyboard": [[{"text": "🎛️ 打开拦截控制台", "callback_data": "nav:status"}]]},
@@ -674,26 +797,154 @@ class AdBlockService:
 
         # Layer 0: If owner spoke in this private chat, permanently whitelist this peer!
         if sender_id == owner_id:
-            peer = self.store.get_peer(owner_id, peer_id)
-            if peer["status"] != "trusted":
-                self.store.set_peer_status(owner_id, peer_id, "trusted", "owner_replied")
-                LOG.info("Auto-whitelisted peer %s (owner replied)", peer_id)
-            if not peer["profile"]:
-                self._get_peer_profile(owner_id, peer_id, chat, cache_fallback=True)
+            if self._note_owner_message(owner_id, owner_chat_id, peer_id, msg, is_edited=is_edited):
+                self.ensure_contact_profile(owner_id, peer_id, chat)
             return
 
         if sender_id != peer_id:
             return
+        if not is_edited:
+            self.store.note_incoming(owner_id, peer_id, _sent_at(msg))
+        if is_service_message(msg):
+            return
+        # One verdict at a time per peer, shared with the relay bots.
+        with self.review_locks.hold((owner_id, peer_id)):
+            self._review_stranger_message(
+                msg, cid, owner_id, owner_chat_id, peer_id, sender, msg_id, is_edited=is_edited
+            )
 
+    def _note_owner_message(
+        self, owner_id: int, owner_chat_id: int, peer_id: int, msg: dict[str, Any], *, is_edited: bool
+    ) -> bool:
+        """Whitelist the peer the owner wrote to. Returns False if this message is no sign of trust."""
+        if _is_automatic(msg):
+            if not is_edited:
+                self._note_automatic_message(owner_id, owner_chat_id, peer_id, msg)
+            return False
+        peer = self.store.get_peer(owner_id, peer_id)
+        if (
+            is_edited
+            and peer["trust_reason"] != "auto_spam_ban"
+            and (peer["status"] == "blocked" or peer["trust_reason"] in ("btn_reset", "cmd_reset", "owner_outreach"))
+        ):
+            return False  # correcting an old message does not take back a later manual decision
+        if peer["status"] != "trusted":
+            self.store.set_peer_status(owner_id, peer_id, "trusted", "owner_replied")
+            LOG.info("Auto-whitelisted peer %s (owner replied)", peer_id)
+        return True
+
+    def _note_automatic_message(self, owner_id: int, owner_chat_id: int, peer_id: int, msg: dict[str, Any]) -> None:
+        """Something was sent in the owner's name without the owner typing it. It never trusts or unblocks anybody.
+
+        Telegram marks greeting, away and scheduled messages alike. The first two only ever answer a message, so a
+        stranger can cause them: they change nothing, or every ad would be protected by the greeting it triggers.
+        Without a message to answer it was scheduled by the owner, and the contact's reply must not be deleted.
+        A bot may also follow up on strangers much later, so it only counts if the stranger has never written."""
+        peer = self.store.get_peer(owner_id, peer_id)
+        unrecorded = self._unrecorded_incoming.get((str(msg.get("business_connection_id") or ""), peer_id))
+        last_incoming = max(int(peer["last_incoming_at"]), unrecorded or 0)
+        if msg.get("sender_business_bot"):
+            is_answer = bool(last_incoming or peer["incoming_count"])
+        else:
+            is_answer = bool(last_incoming) and _sent_at(msg) - last_incoming <= AUTOMATIC_ANSWER_WINDOW_SEC
+        if is_answer:
+            return
+        if peer["status"] == "unknown":
+            self.store.mark_outreach(owner_id, peer_id)
+        elif peer["trust_reason"] == "auto_spam_ban":
+            self._ask_about_auto_ban(owner_id, owner_chat_id, peer_id, peer)
+
+    def _ask_about_auto_ban(self, owner_id: int, owner_chat_id: int, peer_id: int, peer: dict[str, Any]) -> None:
+        """The owner has written to somebody who was banned automatically: only the owner can say which is right."""
+        key = (owner_id, peer_id)
+        if self._ban_questions.matches(key, peer["status_rev"]):
+            return
+        self._ban_questions.remember(key, peer["status_rev"])
+        entry_id = self.store.latest_recycle_id(owner_id, peer_id)
+        profile = peer["profile"] or {}
+        link = self._format_peer_link(peer_id, profile.get("full_name"), profile.get("username"))
+        allow = f"allow:{entry_id}" if entry_id is not None else f"reallow_p:{peer_id}"
+        text = (
+            f"📤 <b>你有定时消息发给了已被自动拉黑的</b> {link}\n\n"
+            "• 拉黑仍然有效：TA 的回复会被直接删除，仅文字存档到回收站。\n"
+            "• 如果当时是误拦，请点下方按钮加白。"
+        )
+        markup = {"inline_keyboard": [[{"text": "✅ 误拦加白", "callback_data": allow}]]}
+
+        def _ask() -> None:
+            if not self._safe_send(owner_chat_id, text, reply_markup=markup, disable_notification=False):
+                self._ban_questions.forget(key)  # ask again with the next message
+
+        # On its own thread: this may run in the polling loop.
+        threading.Thread(target=_ask, daemon=True, name=f"ask-ban-{owner_id}-{peer_id}").start()
+
+    def note_business_update(self, upd: dict[str, Any]) -> tuple[int, int, dict[str, Any]] | None:
+        """Take note of who wrote to whom before anything is queued, so no later review can overtake it.
+
+        Returns (owner_id, peer_id, chat) for an owner's message; it must then not be handled again, because a second,
+        later whitelisting could undo a ban made in between. Returns None for every other update."""
+        is_edited = "business_message" not in upd
+        msg = upd.get("business_message") or upd.get("edited_business_message")
+        if not isinstance(msg, dict) or (msg.get("chat") or {}).get("type") != "private":
+            return None
+        peer_id = int(msg["chat"]["id"])
+        sender_id = int((msg.get("from") or {}).get("id") or 0)
+        cid = str(msg.get("business_connection_id") or "")
+        if sender_id == peer_id and not is_edited:
+            # Kept until it is in the database: that may take a connection lookup, or fail.
+            self._unrecorded_incoming.remember((cid, peer_id), _sent_at(msg))
+        conn = self.store.get_connection(cid)
+        if not conn or not conn.get("is_enabled"):
+            return None
+        owner_id = int(conn["owner_user_id"])
+        if self.has_any_owner() and not self.is_owner(owner_id):
+            return None
+        if sender_id == peer_id and sender_id != owner_id and not is_edited:
+            self.store.note_incoming(owner_id, peer_id, _sent_at(msg))
+            self._unrecorded_incoming.forget((cid, peer_id))
+        if sender_id != owner_id:
+            return None
+        self._note_owner_message(owner_id, int(conn["owner_chat_id"]), peer_id, msg, is_edited=is_edited)
+        return owner_id, peer_id, msg["chat"]
+
+    def ensure_contact_profile(self, owner_id: int, peer_id: int, chat: dict[str, Any]) -> None:
+        peer = self.store.get_peer(owner_id, peer_id)
+        if peer["status"] == "trusted" and not peer["profile"]:
+            self._get_peer_profile(owner_id, peer_id, chat, cache_fallback=True)
+
+    def _review_stranger_message(
+        self,
+        msg: dict[str, Any],
+        cid: str,
+        owner_id: int,
+        owner_chat_id: int,
+        peer_id: int,
+        sender: dict[str, Any],
+        msg_id: int,
+        *,
+        is_edited: bool,
+    ) -> None:
         peer = self.store.get_peer(owner_id, peer_id)
         if peer["status"] == "trusted":
             return
+        status_rev = int(peer["status_rev"])
 
         # Instant zero-cost delete for blacklisted repeat spammers
         if peer["status"] == "blocked":
-            self._try_read_and_delete(cid, peer_id, [msg_id])
-            LOG.info("Deleted message %s from blacklisted peer %s", msg_id, peer_id)
+            if peer["trust_reason"] == "auto_spam_ban":
+                self._archive_silent_delete(owner_id, peer_id, msg)
+            if self._try_read_and_delete(
+                cid, peer_id, [msg_id], still_valid=lambda: self._is_blocked(owner_id, peer_id)
+            ):
+                LOG.info("Deleted message %s from blacklisted peer %s", msg_id, peer_id)
+            else:
+                LOG.warning("Could not delete message %s from blacklisted peer %s", msg_id, peer_id)
             return
+
+        content_key = (owner_id, peer_id, msg_id)
+        fingerprint = content_fingerprint(msg)
+        if is_edited and self._reviewed_content.matches(content_key, fingerprint):
+            return  # nothing visible changed, so the earlier review still stands
 
         already_pending = msg_id in peer["pending_msg_ids"]
         if not (is_edited and already_pending) and int(peer["incoming_count"]) >= self.cold_start_max_messages:
@@ -756,7 +1007,8 @@ class AdBlockService:
                 except Exception as exc:
                     LOG.warning("Photo download failed for %s: %s", peer_id, exc)
             try:
-                verdict = clf.classify(signals, peer["recent_context"], image_bytes)
+                with self.llm_slot(owner_id):
+                    verdict = clf.classify(signals, peer["recent_context"], image_bytes)
                 if engine_kind == "byok":
                     self.store.increment_daily_byok_usage(owner_id, _today_key())
                 guarded = apply_post_llm_guardrails(
@@ -787,6 +1039,12 @@ class AdBlockService:
                     verdict.category,
                     verdict.reason_zh,
                 )
+            except NoFreeLLMSlot:
+                LOG.warning("No free LLM slot for owner=%s; skipping review of peer=%s", owner_id, peer_id)
+                if engine_kind != "byok":
+                    self.store.refund_llm_quota(owner_id, _today_key())
+                self.notify_reviews_skipped(owner_id, owner_chat_id)
+                return
             except Exception as exc:
                 is_parse_err = isinstance(exc, (LLMResponseParseError, ValueError)) and not isinstance(
                     exc, urllib.error.HTTPError
@@ -813,41 +1071,86 @@ class AdBlockService:
                         self._notify_byok_runtime_error(admin_id, admin_id, shared_detail, is_parse_error=is_parse_err)
                 return
 
+        conn = self.store.get_connection(cid)
+        if not conn or not conn.get("is_enabled") or (self.has_any_owner() and not self.is_owner(owner_id)):
+            LOG.info("Skipping verdict for peer %s (automation was switched off meanwhile)", peer_id)
+            return
         latest_peer = self.store.get_peer(owner_id, peer_id)
         if latest_peer["status"] == "trusted":
             LOG.info("Skipping verdict for peer %s (owner replied while LLM was running)", peer_id)
             return
         if latest_peer["status"] == "blocked":
             LOG.info("Skipping verdict for peer %s (blacklisted while LLM was running)", peer_id)
-            self._try_read_and_delete(cid, peer_id, [msg_id])
+            self._try_read_and_delete(cid, peer_id, [msg_id], still_valid=lambda: self._is_blocked(owner_id, peer_id))
             return
 
-        if verdict.verdict == "spam" and verdict.confidence >= self.spam_confidence:
-            ids_to_delete = list(peer["pending_msg_ids"]) or [msg_id]
-            deleted_ok = self._try_read_and_delete(cid, peer_id, ids_to_delete)
-            if deleted_ok:
-                self.store.clear_pending_msg_ids(owner_id, peer_id)
-            auto_banned = False
-            if self._is_auto_ban_enabled(owner_id):
-                self.store.set_peer_status(owner_id, peer_id, "blocked", "auto_spam_ban")
-                auto_banned = True
-                LOG.info("Auto-blacklisted spam peer %s for owner %s", peer_id, owner_id)
-            content_log = "\n".join(peer["recent_context"]) or snippet
-            entry_id = self.store.add_recycle_entry(
-                owner_user_id=owner_id,
-                connection_id=cid,
-                peer_id=peer_id,
-                peer_name=signals["sender_name"],
-                peer_username=signals["sender_username"],
-                peer_bio=signals["sender_bio"],
-                verdict="spam",
-                category=verdict.category,
-                confidence=verdict.confidence,
-                reason=verdict.reason_zh,
-                deleted=deleted_ok,
-                deleted_msg_ids=ids_to_delete,
-                content_summary=content_log,
+        if int(latest_peer["status_rev"]) != status_rev:
+            LOG.info("Skipping verdict for peer %s (owner changed their status while it was running)", peer_id)
+            return
+
+        self._reviewed_content.remember(content_key, fingerprint)
+        # The stored context keeps 300 characters per message; archive the judged message in full.
+        content_log = compose_archive(peer["recent_context"][:-1], snippet)
+        entry = {
+            "connection_id": cid,
+            "peer_name": signals["sender_name"],
+            "peer_username": signals["sender_username"],
+            "peer_bio": signals["sender_bio"],
+            "category": verdict.category,
+            "confidence": verdict.confidence,
+            "reason": verdict.reason_zh,
+            "deleted": False,
+            "deleted_msg_ids": list(peer["pending_msg_ids"]) or [msg_id],
+            "content_summary": content_log,
+        }
+        delete_it = verdict.verdict == "spam" and verdict.confidence >= self.spam_confidence
+        auto_banned = False
+        entry_id: int | None = None
+        if delete_it:
+            auto_banned = self._is_auto_ban_enabled(owner_id)
+            # Atomic: loses against any manual decision made since this review started. Archived before deleting,
+            # so a crash in between can never lose the content.
+            entry_id = self.store.record_spam(owner_id, peer_id, status_rev, ban=auto_banned, **entry)
+            if entry_id is not None:
+                if auto_banned:
+                    status_rev += 1
+                    LOG.info("Auto-blacklisted spam peer %s for owner %s", peer_id, owner_id)
+            elif self._is_outreach(owner_id, peer_id):
+                verdict = alert_only(verdict, _OUTREACH_NOTE)
+                delete_it = False
+            elif not self._is_blocked(owner_id, peer_id):
+                LOG.info("Skipping late spam verdict for peer %s (status changed meanwhile)", peer_id)
+                return
+        if delete_it:
+            ids_to_delete = entry["deleted_msg_ids"]
+
+            def _still_valid() -> bool:
+                now_peer = self.store.get_peer(owner_id, peer_id)
+                return now_peer["status"] == "blocked" or (
+                    int(now_peer["status_rev"]) == status_rev and now_peer["trust_reason"] != "owner_outreach"
+                )
+
+            if entry_id is None:  # the owner blocked the peer meanwhile
+                auto_banned = False
+                entry_id = self.store.add_recycle_entry(owner_id, peer_id=peer_id, verdict="spam", **entry)
+            deleted_ok = self._try_read_and_delete(
+                cid,
+                peer_id,
+                ids_to_delete,
+                still_valid=_still_valid,
             )
+            if deleted_ok:
+                self.store.mark_recycle_deleted(entry_id, ids_to_delete)
+                self.store.remove_pending_msg_ids(owner_id, peer_id, ids_to_delete)
+            elif self._is_outreach(owner_id, peer_id):
+                # A scheduled message went out during the deletion: nobody decided, so tell the owner.
+                self._notify_suspicious_card(
+                    owner_chat_id, entry_id, alert_only(verdict, _OUTREACH_NOTE), signals, content_log
+                )
+                return
+            elif not _still_valid():
+                LOG.info("Kept messages of peer %s (owner decided during deletion)", peer_id)
+                return
             self._notify_recycle_card(
                 owner_chat_id,
                 entry_id,
@@ -859,36 +1162,54 @@ class AdBlockService:
                 auto_banned=auto_banned,
             )
         elif verdict.verdict in ("spam", "suspicious") and verdict.confidence >= self.suspicious_confidence:
-            ids_candidate = list(peer["pending_msg_ids"]) or [msg_id]
-            content_log = "\n".join(peer["recent_context"]) or snippet
-            entry_id = self.store.add_recycle_entry(
-                owner_user_id=owner_id,
-                connection_id=cid,
-                peer_id=peer_id,
-                peer_name=signals["sender_name"],
-                peer_username=signals["sender_username"],
-                peer_bio=signals["sender_bio"],
-                verdict="suspicious",
-                category=verdict.category,
-                confidence=verdict.confidence,
-                reason=verdict.reason_zh,
-                deleted=False,
-                deleted_msg_ids=ids_candidate,
-                content_summary=content_log,
-            )
+            entry["reason"] = verdict.reason_zh
+            entry_id = self.store.add_recycle_entry(owner_id, peer_id=peer_id, verdict="suspicious", **entry)
             self._notify_suspicious_card(owner_chat_id, entry_id, verdict, signals, content_log)
 
-    def _try_read_and_delete(self, connection_id: str, peer_id: int, msg_ids: list[int]) -> bool:
+    def _archive_silent_delete(self, owner_id: int, peer_id: int, msg: dict[str, Any]) -> None:
+        """The automatic ban may be a mistake, so keep what is deleted because of it. Never blocks the deletion."""
+        try:
+            entry_id = self.store.latest_recycle_id(owner_id, peer_id)
+            if entry_id is not None:
+                snippet = build_snippet(extract_signals(msg, {}))[:300]
+                self.store.append_recycle_content(entry_id, f"[拉黑后静默删除] {snippet}")
+        except Exception:
+            LOG.exception("Could not archive a silently deleted message of peer %s", peer_id)
+
+    def _try_read_and_delete(
+        self,
+        connection_id: str,
+        peer_id: int,
+        msg_ids: list[int],
+        *,
+        still_valid: Callable[[], bool] | None = None,
+    ) -> bool:
         if msg_ids:
             try:
                 self.tg.read_business_message(connection_id, peer_id, msg_ids[-1])
             except Exception:
                 pass
-        try:
-            return self.tg.delete_business_messages(connection_id, msg_ids)
-        except Exception as exc:
-            LOG.warning("deleteBusinessMessages failed for peer %s: %s", peer_id, exc)
-            return False
+        waited = 0.0
+        while True:
+            # Marking as read and waiting both take time; the owner may have decided meanwhile.
+            if still_valid is not None and not still_valid():
+                return False
+            try:
+                return self.tg.delete_business_messages(connection_id, msg_ids)
+            except Exception as exc:
+                delay = float(getattr(exc, "retry_after", None) or 0.0) + 0.2
+                if getattr(exc, "code", 0) != 429 or delay <= 0.2 or waited + delay > DELETE_RETRY_WAIT_SEC:
+                    LOG.warning("deleteBusinessMessages failed for peer %s: %s", peer_id, exc)
+                    return False
+            time.sleep(delay)
+            waited += delay
+
+    def _is_outreach(self, owner_id: int, peer_id: int) -> bool:
+        peer = self.store.get_peer(owner_id, peer_id)
+        return bool(peer["status"] == "unknown" and peer["trust_reason"] == "owner_outreach")
+
+    def _is_blocked(self, owner_id: int, peer_id: int) -> bool:
+        return bool(self.store.get_peer(owner_id, peer_id)["status"] == "blocked")
 
     def _format_peer_header(self, name: str, username: str | None, peer_id: int, bio: str | None) -> str:
         lines = [f"👤 <b>发送者</b>：{self._format_peer_link(peer_id, name, username)}"]
@@ -933,7 +1254,7 @@ class AdBlockService:
             f"💡 <b>原因</b>：{html.escape(verdict.reason_zh)}\n"
             f"{auto_ban_line}"
             f"📦 <b>回收站存档 #{entry_id}</b>：\n"
-            f"<blockquote expandable>{html.escape(content_log[:1500])}</blockquote>"
+            f"<blockquote expandable>{html.escape(clip_middle(content_log, 1500))}</blockquote>"
         )
         markup = {
             "inline_keyboard": [
@@ -960,7 +1281,7 @@ class AdBlockService:
             f"{self._format_peer_header(signals['sender_name'], signals['sender_username'], peer_id, signals['sender_bio'])}\n"
             f"🏷️ <b>类型</b>：{html.escape(cat_label)}（置信度 {int(verdict.confidence * 100)}%）\n"
             f"💡 <b>原因</b>：{html.escape(verdict.reason_zh)}\n"
-            f"<blockquote expandable>{html.escape(content_log[:1200])}</blockquote>"
+            f"<blockquote expandable>{html.escape(clip_middle(content_log, 1200))}</blockquote>"
         )
         markup = {
             "inline_keyboard": [
@@ -974,7 +1295,11 @@ class AdBlockService:
         self._safe_send(owner_chat_id, text, reply_markup=markup)
 
     def _build_status_view(self, uid: int) -> tuple[str, dict[str, Any]]:
-        me = self.tg.get_me()
+        try:
+            me = self.tg.get_me()
+        except Exception as exc:
+            LOG.warning("getMe failed while rendering status: %s", exc)
+            me = self.bot_info
         conns = self.store.get_active_connections(uid)
         active = [c for c in conns if c.get("is_enabled")]
         biz_ok = bool(me.get("can_connect_to_business")) or bool(conns)
@@ -1790,7 +2115,7 @@ class AdBlockService:
             text = (
                 "✅ <b>白名单用户</b>\n\n"
                 "当前白名单为空。\n"
-                "<i>提示：你主动回过消息的联系人会自动加白，也可发 <code>/allow</code> 数字ID 手动添加。</i>"
+                "<i>提示：你亲自回过消息的联系人会自动加白（自动或定时消息不算），也可发 <code>/allow</code> 数字ID 手动添加。</i>"
             )
         else:
             lines = [f"✅ <b>白名单用户（最近 {len(rows)} 个）</b>："]
@@ -2243,8 +2568,8 @@ class AdBlockService:
                     self._safe_edit(chat_id, message_id, text, reply_markup=markup)
                     self.tg.answer_callback_query(cb_id, "列表已刷新")
                     return
-                removed_kw = kws.pop(int(idx_s))
-                self._set_user_keywords(uid, kws)
+                removed_kw = kws[int(idx_s)]
+                self._remove_user_keywords(uid, removed_kw)
                 text, markup = self._build_keywords_view(
                     uid,
                     notice=f"✖ 已移除自定义放行词：<code>{html.escape(removed_kw)}</code>",
@@ -2581,29 +2906,30 @@ class AdBlockService:
                 self.tg.answer_callback_query(cb_id, "用户ID无效")
                 return
             target_id = int(raw_id)
+            # Save the decision first: looking up the name can take a network round trip.
+            new_status, status_reason = {
+                "reallow_p": ("trusted", "manual_allow"),
+                "reban_p": ("blocked", "manual_ban"),
+            }.get(action, ("unknown", "btn_reset"))
+            self.store.set_peer_status(uid, target_id, new_status, status_reason)
             name, username = self._resolve_peer_display(uid, target_id)
             if action == "unallow_p":
-                self.store.set_peer_status(uid, target_id, "unknown", "btn_reset")
                 text, markup = self._build_whitelist_view(uid, undo_peer=(target_id, name))
                 self._safe_edit(chat_id, message_id, text, reply_markup=markup)
                 self.tg.answer_callback_query(cb_id, f"已移出白名单：{name[:18]}")
             elif action == "reallow_p":
-                self.store.set_peer_status(uid, target_id, "trusted", "manual_allow")
                 text, markup = self._build_whitelist_view(uid)
                 self._safe_edit(chat_id, message_id, text, reply_markup=markup)
                 self.tg.answer_callback_query(cb_id, f"已恢复白名单：{name[:18]}")
             elif action == "unban_p":
-                self.store.set_peer_status(uid, target_id, "unknown", "btn_reset")
                 text, markup = self._build_blacklist_view(uid, undo_peer=(target_id, name))
                 self._safe_edit(chat_id, message_id, text, reply_markup=markup)
                 self.tg.answer_callback_query(cb_id, f"已解封：{name[:18]}")
             elif action == "reban_p":
-                self.store.set_peer_status(uid, target_id, "blocked", "manual_ban")
                 text, markup = self._build_blacklist_view(uid)
                 self._safe_edit(chat_id, message_id, text, reply_markup=markup)
                 self.tg.answer_callback_query(cb_id, f"已重新拉黑：{name[:18]}")
             elif action == "reset_p":
-                self.store.set_peer_status(uid, target_id, "unknown", "btn_reset")
                 self._safe_edit(
                     chat_id,
                     message_id,
@@ -2633,6 +2959,8 @@ class AdBlockService:
             if action == "rallow":
                 self.store.set_peer_status(owner_id, peer_id, "trusted", "manual_allow")
                 toast = "已加入白名单"
+                if cid == "relay" and entry["deleted"]:
+                    toast = "已加白。原消息未补发：请到双向机器人的拦截卡片点「误拦加白」"
             elif action == "rban":
                 self.store.set_peer_status(owner_id, peer_id, "blocked", "manual_ban")
                 toast = "已加入黑名单"
@@ -2640,12 +2968,12 @@ class AdBlockService:
                 if cid == "relay":
                     toast = "双向消息无需补删"
                 else:
-                    peer = self.store.get_peer(owner_id, peer_id)
-                    ids_to_del = sorted(set(entry["deleted_msg_ids"]) | set(peer["pending_msg_ids"]))
+                    # Only what this record shows; later messages were neither listed nor archived here.
+                    ids_to_del = sorted(set(entry["deleted_msg_ids"]))
                     ok = self._try_read_and_delete(cid, peer_id, ids_to_del)
                     if ok:
                         self.store.mark_recycle_deleted(entry_id, ids_to_del)
-                        self.store.clear_pending_msg_ids(owner_id, peer_id)
+                        self.store.remove_pending_msg_ids(owner_id, peer_id, ids_to_del)
                     toast = "已补删消息" if ok else "删除未生效"
             text, markup = self._build_recent_view(uid)
             self._safe_edit(chat_id, message_id, text, reply_markup=markup)
@@ -2657,6 +2985,8 @@ class AdBlockService:
         if action == "allow":
             self.store.set_peer_status(owner_id, peer_id, "trusted", "manual_allow")
             note = f"✅ 已将 {peer_link} 加入白名单，后续私聊不再拦截。"
+            if cid == "relay" and entry["deleted"]:
+                note += "\n📮 原消息未补发：请到双向机器人的拦截卡片点「误拦加白」补发。"
             follow_markup = {
                 "inline_keyboard": [
                     [
@@ -2704,14 +3034,23 @@ class AdBlockService:
                     }
                     self.tg.answer_callback_query(cb_id, "双向消息无需删除")
             else:
-                peer = self.store.get_peer(owner_id, peer_id)
-                ids_to_del = sorted(set(entry["deleted_msg_ids"]) | set(peer["pending_msg_ids"]))
+                ids_to_del = sorted(set(entry["deleted_msg_ids"]))
+                if action == "delban":
+                    # The ban also removes what came after the card, so put that text on record first.
+                    peer = self.store.get_peer(owner_id, peer_id)
+                    extra_ids = set(peer["pending_msg_ids"]) - set(ids_to_del)
+                    if extra_ids:
+                        for line in peer["recent_context"]:
+                            if line not in str(entry["content_summary"] or ""):
+                                self.store.append_recycle_content(entry_id, line)
+                        entry = self.store.get_recycle_entry(entry_id) or entry
+                        ids_to_del = sorted(extra_ids | set(ids_to_del))
+                    self.store.set_peer_status(owner_id, peer_id, "blocked", "manual_ban")
                 ok = self._try_read_and_delete(cid, peer_id, ids_to_del)
                 if ok:
                     self.store.mark_recycle_deleted(entry_id, ids_to_del)
-                    self.store.clear_pending_msg_ids(owner_id, peer_id)
+                    self.store.remove_pending_msg_ids(owner_id, peer_id, ids_to_del)
                 if action == "delban":
-                    self.store.set_peer_status(owner_id, peer_id, "blocked", "manual_ban")
                     note = f"🚫 已删除消息（{'成功' if ok else '未生效'}）并永久拉黑 {peer_link}。"
                     follow_markup = {
                         "inline_keyboard": [
@@ -2752,7 +3091,7 @@ class AdBlockService:
         old_html = (
             f"📦 <b>记录 #{entry_id}</b> | {peer_link}\n"
             f"🏷️ 原因：{html.escape(entry['reason'])}\n"
-            f"<blockquote expandable>{html.escape(entry['content_summary'][:1400])}</blockquote>\n\n"
+            f"<blockquote expandable>{html.escape(clip_middle(entry['content_summary'], 1400))}</blockquote>\n\n"
             f"{note}"
         )
         self._safe_edit(chat_id, message_id, old_html, reply_markup=follow_markup)
@@ -3269,10 +3608,13 @@ class AdBlockService:
                 self._safe_send(chat_id, f"用法：<code>{cmd} 对方数字ID</code>", disable_notification=False)
                 return
             target_id = int(parts[1])
+            decision = {"/allow": ("trusted", "cmd_allow"), "/ban": ("blocked", "cmd_ban")}.get(
+                cmd, ("unknown", "cmd_reset")
+            )
+            self.store.set_peer_status(uid, target_id, *decision)
             name, username = self._resolve_peer_display(uid, target_id)
             link = self._format_peer_link(target_id, name, username)
             if cmd == "/allow":
-                self.store.set_peer_status(uid, target_id, "trusted", "cmd_allow")
                 self._safe_send(
                     chat_id,
                     f"✅ 已将 {link} 加入白名单。",
@@ -3287,7 +3629,6 @@ class AdBlockService:
                     disable_notification=False,
                 )
             elif cmd == "/ban":
-                self.store.set_peer_status(uid, target_id, "blocked", "cmd_ban")
                 self._safe_send(
                     chat_id,
                     f"🚫 已将 {link} 加入黑名单。",
@@ -3302,7 +3643,6 @@ class AdBlockService:
                     disable_notification=False,
                 )
             else:
-                self.store.set_peer_status(uid, target_id, "unknown", "cmd_reset")
                 self._safe_send(chat_id, f"↩️ 已将 {link} 恢复为默认审查状态。", disable_notification=False)
 
     def _build_adduser_result_card(
@@ -3360,6 +3700,34 @@ class AdBlockService:
         except Exception as exc:
             LOG.debug("Share enabled notice to %s skipped: %s", target_id, exc)
 
+    def _send_later(self, chat_id: int, text: str, delay: float, attempts: int, **options: Any) -> bool:
+        """Repeat a card after a flood limit on its own thread: reviews and deletions must not wait for it."""
+        if attempts <= 0 or delay > MAX_DEFERRED_WAIT_SEC:
+            return False
+        with self._state_lock:
+            if self._deferred_sends >= MAX_DEFERRED_SENDS:
+                return False
+            self._deferred_sends += 1
+
+        def _run() -> None:
+            try:
+                self.tg.send_message(chat_id, text, **options)
+            except TelegramAPIError as exc:
+                if exc.code == 429 and exc.retry_after:
+                    self._send_later(chat_id, text, exc.retry_after + 0.5, attempts - 1, **options)
+                else:
+                    LOG.error("Deferred message to %s failed: %s", chat_id, exc)
+            except Exception as exc:
+                LOG.error("Deferred message to %s failed: %s", chat_id, exc)
+            finally:
+                with self._state_lock:
+                    self._deferred_sends -= 1
+
+        timer = threading.Timer(delay, _run)
+        timer.daemon = True
+        timer.start()
+        return True
+
     def _safe_send(
         self,
         chat_id: int,
@@ -3367,7 +3735,7 @@ class AdBlockService:
         *,
         reply_markup: dict[str, Any] | None = None,
         disable_notification: bool = True,
-    ) -> None:
+    ) -> bool:
         try:
             self.tg.send_message(
                 chat_id,
@@ -3375,7 +3743,18 @@ class AdBlockService:
                 reply_markup=reply_markup,
                 disable_notification=disable_notification,
             )
+            return True
         except TelegramAPIError as exc:
+            if exc.code == 429 and exc.retry_after and self._send_later(
+                chat_id,
+                text,
+                exc.retry_after + 0.5,
+                3,
+                reply_markup=reply_markup,
+                disable_notification=disable_notification,
+            ):
+                LOG.warning("Message to %s delayed by a flood limit of %.0fs", chat_id, exc.retry_after)
+                return True
             if exc.code == 400 and "tg://user?id=" in text:
                 fallback_text = _TG_USER_LINK_RE.sub(r"\1", text)
                 try:
@@ -3385,13 +3764,14 @@ class AdBlockService:
                         reply_markup=reply_markup,
                         disable_notification=disable_notification,
                     )
-                    return
+                    return True
                 except Exception as retry_exc:
                     LOG.error("Retry send_message failed to %s: %s", chat_id, retry_exc)
-                    return
+                    return False
             LOG.error("Failed to send message to %s: %s", chat_id, exc)
         except Exception as exc:
             LOG.error("Failed to send message to %s: %s", chat_id, exc)
+        return False
 
     def _safe_edit(
         self,
@@ -3452,7 +3832,8 @@ def bootstrap_bot(
                 openai_model,
             )
             return True
-        except (TelegramAPIError, urllib.error.URLError, TimeoutError, OSError) as exc:
+        except Exception as exc:
+            # Also covers truncated or non-JSON answers from a proxy, which are not OSError.
             if isinstance(exc, TelegramAPIError) and exc.code in (401, 404):
                 raise
             LOG.warning(
@@ -3583,29 +3964,170 @@ def run_forever() -> None:
 
     saved_offset = store.get_kv("update_offset")
     offset: int | None = int(saved_offset) if saved_offset else None
+    dispatcher = UpdateDispatcher(service)
 
-    with ThreadPoolExecutor(max_workers=4, thread_name_prefix="upd") as pool:
-        while not stop:
-            try:
-                updates = tg.get_updates(offset=offset, timeout=25)
-                for upd in updates:
-                    offset = int(upd["update_id"]) + 1
-                    store.set_kv("update_offset", str(offset))
-                    pool.submit(_safe_dispatch, service, upd)
-            except TelegramAPIError as exc:
-                if exc.code == 409:
-                    LOG.warning("409 Conflict on getUpdates (another instance polling?); backing off 5s")
-                    time.sleep(5.0)
-                else:
-                    LOG.warning("Telegram API error: %s", exc)
-                    time.sleep(3.0)
-            except Exception as exc:
-                LOG.warning("Polling error: %s", exc)
-                time.sleep(3.0)
+    def _pause(seconds: float) -> None:
+        deadline = time.monotonic() + seconds
+        while not stop and time.monotonic() < deadline:
+            time.sleep(0.2)
 
-    relay_manager.stop_all(timeout=3.0)
+    while not stop:
+        try:
+            offset = poll_once(
+                tg, store, "update_offset", offset, dispatcher.dispatch, stop_check=lambda: stop, timeout=25
+            )
+        except TelegramAPIError as exc:
+            if exc.code == 409:
+                LOG.warning("409 Conflict on getUpdates (another instance polling?); backing off 5s")
+                _pause(5.0)
+            else:
+                LOG.warning("Telegram API error: %s", exc)
+                _pause(max(3.0, min(60.0, exc.retry_after or 0.0)))
+        except Exception as exc:
+            LOG.warning("Polling error: %s", exc)
+            _pause(3.0)
+
+    relay_manager.stop_all(timeout=RELAY_STOP_TIMEOUT_SEC)
+    dispatcher.shutdown()
     store.close()
     LOG.info("Stopped cleanly.")
+
+
+def poll_once(
+    tg: Any,
+    store: Store,
+    offset_key: str,
+    offset: int | None,
+    dispatch: Callable[[dict[str, Any]], None],
+    *,
+    stop_check: Callable[[], bool] | None = None,
+    **poll_args: Any,
+) -> int | None:
+    """Fetch one batch, hand every update over, then save the offset once.
+
+    Handing over first means a failing offset write can no longer drop an update. Once stop_check() is true the
+    rest of the batch is left with Telegram and arrives again after the restart.
+    """
+    updates = tg.get_updates(offset=offset, **poll_args)
+    start = offset
+    for upd in updates:
+        if stop_check is not None and stop_check():
+            break
+        try:
+            dispatch(upd)
+        except Exception as exc:
+            LOG.error("Could not queue update %s, will fetch it again: %s", upd.get("update_id"), exc)
+            if offset == start:
+                raise
+            break
+        offset = int(upd["update_id"]) + 1
+    if offset != start:
+        try:
+            store.set_kv(offset_key, str(offset))
+        except Exception as exc:
+            LOG.error("Could not save %s: %s", offset_key, exc)
+    return offset
+
+
+_DECISION_ACTIONS = frozenset(
+    "allow ban del delban reset_e rallow rban rdel unallow_p reallow_p unban_p reban_p reset_p toggle".split()
+)
+_DECISION_COMMANDS = frozenset({"/allow", "/unallow", "/ban", "/unban"})
+
+
+class UpdateDispatcher:
+    """Three lanes: decisions about a peer, other owner actions (which may test an API key for many seconds), and
+    stranger reviews (which wait for the model). A slow one never delays a faster one."""
+
+    def __init__(
+        self,
+        service: AdBlockService,
+        *,
+        decision_workers: int = 8,
+        control_workers: int = 4,
+        review_workers: int = 6,
+    ) -> None:
+        self._service = service
+        self._lanes = {
+            "review": KeyedSerialExecutor(review_workers, "rev"),
+            "control": KeyedSerialExecutor(control_workers, "ctl"),
+            "decision": KeyedSerialExecutor(decision_workers, "dec"),
+        }
+
+    def _decision_key(self, user_id: Any, action: str, target: str) -> tuple[Any, ...]:
+        """Decisions about one peer keep their order; those about different peers must not wait for each other."""
+        try:
+            target_id = int(target)
+            if action.startswith("/") or action.endswith("_p"):
+                return ("peer", user_id, target_id)
+            entry = self._service.store.get_recycle_entry(target_id)
+            if entry:
+                return ("peer", user_id, int(entry["peer_id"]))
+        except Exception:
+            pass  # not a number, or the lookup failed: the handler deals with it
+        return ("user", user_id)
+
+    def route(self, upd: dict[str, Any]) -> tuple[str, tuple[Any, ...]]:
+        """Return (lane, ordering key). Updates with the same lane and key run one after another."""
+        msg = upd.get("business_message") or upd.get("edited_business_message")
+        if isinstance(msg, dict):
+            chat_id = (msg.get("chat") or {}).get("id")
+            sender_id = (msg.get("from") or {}).get("id")
+            lane = "review" if sender_id == chat_id else "decision"
+            return lane, ("chat", msg.get("business_connection_id"), chat_id)
+        for field in ("callback_query", "message"):
+            obj = upd.get(field)
+            if isinstance(obj, dict):
+                user_id = (obj.get("from") or {}).get("id")
+                if field == "callback_query":
+                    action, _, target = str(obj.get("data") or "").partition(":")
+                    is_decision = action in _DECISION_ACTIONS
+                else:
+                    words = str(obj.get("text") or "").split()[:2]
+                    action = words[0].split("@")[0].lower() if words else ""
+                    target = words[1] if len(words) > 1 else ""
+                    is_decision = action in _DECISION_COMMANDS
+                if is_decision:
+                    return "decision", self._decision_key(user_id, action, target)
+                return "control", ("user", user_id)
+        return "decision", ("other",)
+
+    def dispatch(self, upd: dict[str, Any]) -> None:
+        lane, key = self.route(upd)
+        decisions = self._lanes["decision"]
+        if key[0] == "chat" and decisions.pending():
+            # Keep the immediate path for replies during slow model calls. Only an already
+            # queued decision for this contact may delay a later reply or incoming review.
+            try:
+                conn = self._service.store.get_connection(str(key[1] or ""))
+            except Exception:
+                conn = None  # the ordinary handler can retry the connection lookup
+            if conn:
+                peer_key = ("peer", int(conn["owner_user_id"]), key[2])
+                if decisions.has_pending(peer_key):
+                    decisions.submit(peer_key, self._dispatch_update, upd, lane, key, True)
+                    return
+        self._dispatch_update(upd, lane, key, False)
+
+    def _dispatch_update(
+        self, upd: dict[str, Any], lane: str, key: tuple[Any, ...], in_decision_lane: bool
+    ) -> None:
+        try:
+            noted = self._service.note_business_update(upd)
+        except Exception:
+            LOG.exception("Could not take note of update %s", upd.get("update_id"))
+            noted = None
+        if noted is not None:
+            self._lanes["control"].submit(key, self._service.ensure_contact_profile, *noted)
+        elif in_decision_lane and lane == "decision":
+            _safe_dispatch(self._service, upd)
+        else:
+            self._lanes[lane].submit(key, _safe_dispatch, self._service, upd)
+
+    def shutdown(self) -> None:
+        # Deferred business updates may submit profile refreshes and reviews.
+        for name in ("decision", "review", "control"):
+            self._lanes[name].shutdown()
 
 
 def _safe_dispatch(service: AdBlockService, upd: dict[str, Any]) -> None:

@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 LIMIT_BYOK_ONLY = -1
+MAX_CONTENT_SUMMARY_CHARS = 6000
 
 
 class Store:
@@ -19,6 +20,7 @@ class Store:
         self._lock = threading.RLock()
         self._conn = sqlite3.connect(str(self.db_path), timeout=15.0, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
+        self._relay_saves_since_prune: dict[tuple[int, int], int] = {}
         try:
             os.chmod(self.db_path, 0o600)
         except OSError:
@@ -61,8 +63,12 @@ class Store:
                     profile_json TEXT,
                     profile_cached_at INTEGER NOT NULL DEFAULT 0,
                     updated_at INTEGER NOT NULL,
+                    status_rev INTEGER NOT NULL DEFAULT 0, -- bumped by every status decision
+                    last_incoming_at INTEGER NOT NULL DEFAULT 0, -- Telegram time of the peer's latest business message
                     PRIMARY KEY (owner_user_id, peer_id)
                 );
+                CREATE INDEX IF NOT EXISTS idx_peer_states_status
+                    ON peer_states(owner_user_id, status, updated_at DESC);
 
                 CREATE TABLE IF NOT EXISTS recycle_bin (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -81,6 +87,10 @@ class Store:
                     content_summary TEXT NOT NULL,
                     created_at INTEGER NOT NULL
                 );
+                CREATE INDEX IF NOT EXISTS idx_recycle_bin_owner_deleted
+                    ON recycle_bin(owner_user_id, deleted);
+                CREATE INDEX IF NOT EXISTS idx_recycle_bin_owner_peer
+                    ON recycle_bin(owner_user_id, peer_id);
 
                 CREATE TABLE IF NOT EXISTS allowed_users (
                     user_id INTEGER PRIMARY KEY,
@@ -159,6 +169,14 @@ class Store:
                 self._conn.execute(
                     "ALTER TABLE user_api_configs ADD COLUMN reasoning_effort TEXT NOT NULL DEFAULT ''"
                 )
+            ps_cols = {
+                str(r["name"])
+                for r in self._conn.execute("PRAGMA table_info(peer_states)").fetchall()
+            }
+            if "status_rev" not in ps_cols:
+                self._conn.execute("ALTER TABLE peer_states ADD COLUMN status_rev INTEGER NOT NULL DEFAULT 0")
+            if "last_incoming_at" not in ps_cols:
+                self._conn.execute("ALTER TABLE peer_states ADD COLUMN last_incoming_at INTEGER NOT NULL DEFAULT 0")
             au_cols = {
                 str(r["name"])
                 for r in self._conn.execute("PRAGMA table_info(allowed_users)").fetchall()
@@ -172,8 +190,11 @@ class Store:
                 for r in self._conn.execute("PRAGMA table_info(relay_messages)").fetchall()
             }
             if "bot_id" not in rm_cols or "owner_user_id" not in rm_cols:
+                # One explicit transaction: a crash midway must leave the old table intact and retryable.
                 self._conn.executescript(
                     """
+                    BEGIN IMMEDIATE;
+                    DROP TABLE IF EXISTS relay_messages_v2;
                     CREATE TABLE relay_messages_v2 (
                         bot_id INTEGER NOT NULL DEFAULT 0,
                         owner_user_id INTEGER NOT NULL DEFAULT 0,
@@ -192,6 +213,7 @@ class Store:
                     ALTER TABLE relay_messages_v2 RENAME TO relay_messages;
                     CREATE INDEX IF NOT EXISTS idx_relay_messages_created_at
                         ON relay_messages(created_at);
+                    COMMIT;
                     """
                 )
 
@@ -288,6 +310,8 @@ class Store:
                     "owner_user_id": owner_user_id,
                     "peer_id": peer_id,
                     "status": "unknown",
+                    "status_rev": 0,
+                    "last_incoming_at": 0,
                     "trust_reason": None,
                     "incoming_count": 0,
                     "pending_msg_ids": [],
@@ -302,20 +326,92 @@ class Store:
             return d
 
     def set_peer_status(self, owner_user_id: int, peer_id: int, status: str, reason: str) -> None:
+        """Record a status decision. Trusting or resetting a peer also forgets what was held against them."""
         now = int(time.time())
         with self._lock, self._conn:
             self._conn.execute(
                 """
-                INSERT INTO peer_states(owner_user_id, peer_id, status, trust_reason, pending_msg_ids_json, updated_at)
-                VALUES (?, ?, ?, ?, '[]', ?)
+                INSERT INTO peer_states(
+                    owner_user_id, peer_id, status, trust_reason, pending_msg_ids_json, updated_at, status_rev
+                )
+                VALUES (?, ?, ?, ?, '[]', ?, 1)
                 ON CONFLICT(owner_user_id, peer_id) DO UPDATE SET
                     status=excluded.status,
                     trust_reason=excluded.trust_reason,
-                    pending_msg_ids_json=CASE WHEN excluded.status='trusted' THEN '[]' ELSE peer_states.pending_msg_ids_json END,
-                    updated_at=excluded.updated_at
+                    pending_msg_ids_json=CASE WHEN excluded.status='blocked' THEN peer_states.pending_msg_ids_json ELSE '[]' END,
+                    recent_context_json=CASE WHEN excluded.status='unknown' THEN '[]' ELSE peer_states.recent_context_json END,
+                    updated_at=excluded.updated_at,
+                    status_rev=peer_states.status_rev + 1
                 """,
                 (owner_user_id, peer_id, status, reason, now),
             )
+
+    def record_spam(
+        self, owner_user_id: int, peer_id: int, expected_rev: int, *, ban: bool, **entry: Any
+    ) -> int | None:
+        """Archive a spam verdict and, with ban, block the peer, in one transaction: never a ban without its record.
+
+        entry holds the remaining arguments of add_recycle_entry. Returns the entry id, or None (nothing written) if
+        any status decision was made since expected_rev was read or the owner contacted this peer first."""
+        now = int(time.time())
+        with self._lock, self._conn:
+            # Without a ban the row is only touched, which checks the same conditions.
+            cur = self._conn.execute(
+                """
+                UPDATE peer_states
+                SET status=CASE WHEN :ban THEN 'blocked' ELSE status END,
+                    trust_reason=CASE WHEN :ban THEN 'auto_spam_ban' ELSE trust_reason END,
+                    status_rev=status_rev + :ban,
+                    updated_at=:now
+                WHERE owner_user_id=:owner AND peer_id=:peer AND status='unknown' AND status_rev=:rev
+                    AND COALESCE(trust_reason, '') <> 'owner_outreach'
+                """,
+                {"ban": int(ban), "now": now, "owner": owner_user_id, "peer": peer_id, "rev": int(expected_rev)},
+            )
+            if cur.rowcount <= 0:
+                return None
+            return self._insert_recycle_entry(owner_user_id=owner_user_id, peer_id=peer_id, verdict="spam", **entry)
+
+    def note_incoming(self, owner_user_id: int, peer_id: int, sent_at: int) -> None:
+        """Remember when a peer last wrote, to tell automatic answers from messages sent first.
+
+        For trusted peers a time that is up to a minute old is good enough and saves most of the writes."""
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO peer_states(owner_user_id, peer_id, last_incoming_at, updated_at) VALUES (?, ?, ?, ?)
+                ON CONFLICT(owner_user_id, peer_id) DO UPDATE SET last_incoming_at=excluded.last_incoming_at
+                WHERE peer_states.last_incoming_at
+                    < excluded.last_incoming_at - CASE WHEN peer_states.status='trusted' THEN 60 ELSE 0 END
+                """,
+                (owner_user_id, peer_id, int(sent_at), int(time.time())),
+            )
+
+    def mark_outreach(self, owner_user_id: int, peer_id: int) -> None:
+        """The owner's side contacted this undecided peer first. Not a decision: still reviewed, but alerts only."""
+        now = int(time.time())
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO peer_states(owner_user_id, peer_id, status, trust_reason, updated_at)
+                VALUES (?, ?, 'unknown', 'owner_outreach', ?)
+                ON CONFLICT(owner_user_id, peer_id) DO UPDATE SET
+                    trust_reason='owner_outreach', updated_at=excluded.updated_at
+                WHERE peer_states.status='unknown'
+                """,
+                (owner_user_id, peer_id, now),
+            )
+
+    def trust_after_reply(self, owner_user_id: int, peer_id: int, expected_rev: int) -> bool:
+        """Whitelist a peer the owner answered, unless the owner decided otherwise while the reply was being sent."""
+        with self._lock:
+            peer = self.get_peer(owner_user_id, peer_id)
+            if peer["status"] == "trusted":
+                return True
+            if int(peer["status_rev"]) != int(expected_rev) and peer["trust_reason"] != "auto_spam_ban":
+                return False
+            self.set_peer_status(owner_user_id, peer_id, "trusted", "owner_replied")
+            return True
 
     def record_incoming_cold_message(
         self,
@@ -363,15 +459,23 @@ class Store:
             )
             return self.get_peer(owner_user_id, peer_id)
 
-    def clear_pending_msg_ids(self, owner_user_id: int, peer_id: int) -> None:
+    def remove_pending_msg_ids(self, owner_user_id: int, peer_id: int, msg_ids: list[int]) -> None:
+        """Drop only the handled IDs, keeping any message recorded in the meantime."""
+        handled = {int(m) for m in msg_ids}
         now = int(time.time())
         with self._lock, self._conn:
-            self._conn.execute(
-                "UPDATE peer_states SET pending_msg_ids_json='[]', updated_at=? WHERE owner_user_id=? AND peer_id=?",
-                (now, owner_user_id, peer_id),
-            )
+            current = self.get_peer(owner_user_id, peer_id)["pending_msg_ids"]
+            kept = [m for m in current if m not in handled]
+            if len(kept) != len(current):
+                self._conn.execute(
+                    "UPDATE peer_states SET pending_msg_ids_json=?, updated_at=? WHERE owner_user_id=? AND peer_id=?",
+                    (json.dumps(kept), now, owner_user_id, peer_id),
+                )
 
-    def cache_peer_profile(self, owner_user_id: int, peer_id: int, profile: dict[str, Any]) -> None:
+    def cache_peer_profile(
+        self, owner_user_id: int, peer_id: int, profile: dict[str, Any], *, age_sec: int = 0
+    ) -> None:
+        """Store a profile. age_sec back-dates it, so an incomplete one is looked up again sooner."""
         now = int(time.time())
         with self._lock, self._conn:
             self._conn.execute(
@@ -383,7 +487,7 @@ class Store:
                     profile_cached_at=excluded.profile_cached_at,
                     updated_at=excluded.updated_at
                 """,
-                (owner_user_id, peer_id, json.dumps(profile, ensure_ascii=False), now, now),
+                (owner_user_id, peer_id, json.dumps(profile, ensure_ascii=False), now - age_sec, now),
             )
 
     def add_recycle_entry(
@@ -402,34 +506,46 @@ class Store:
         deleted_msg_ids: list[int],
         content_summary: str,
     ) -> int:
-        now = int(time.time())
         with self._lock, self._conn:
-            cur = self._conn.execute(
-                """
-                INSERT INTO recycle_bin(
-                    owner_user_id, connection_id, peer_id, peer_name, peer_username,
-                    peer_bio, verdict, category, confidence, reason, deleted,
-                    deleted_msg_ids_json, content_summary, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    owner_user_id,
-                    connection_id,
-                    peer_id,
-                    peer_name,
-                    peer_username,
-                    peer_bio,
-                    verdict,
-                    category,
-                    confidence,
-                    reason,
-                    1 if deleted else 0,
-                    json.dumps(deleted_msg_ids),
-                    content_summary[:2000],
-                    now,
-                ),
+            return self._insert_recycle_entry(
+                owner_user_id=owner_user_id,
+                connection_id=connection_id,
+                peer_id=peer_id,
+                peer_name=peer_name,
+                peer_username=peer_username,
+                peer_bio=peer_bio,
+                verdict=verdict,
+                category=category,
+                confidence=confidence,
+                reason=reason,
+                deleted=deleted,
+                deleted_msg_ids=deleted_msg_ids,
+                content_summary=content_summary,
             )
-            return int(cur.lastrowid)
+
+    def _insert_recycle_entry(self, *, deleted: bool, deleted_msg_ids: list[int], content_summary: str, **cols: Any) -> int:
+        """Insert within the caller's transaction."""
+        cur = self._conn.execute(
+            """
+            INSERT INTO recycle_bin(
+                owner_user_id, connection_id, peer_id, peer_name, peer_username,
+                peer_bio, verdict, category, confidence, reason, deleted,
+                deleted_msg_ids_json, content_summary, created_at
+            ) VALUES (
+                :owner_user_id, :connection_id, :peer_id, :peer_name, :peer_username,
+                :peer_bio, :verdict, :category, :confidence, :reason, :deleted,
+                :deleted_msg_ids_json, :content_summary, :created_at
+            )
+            """,
+            {
+                **cols,
+                "deleted": 1 if deleted else 0,
+                "deleted_msg_ids_json": json.dumps(deleted_msg_ids),
+                "content_summary": content_summary[:MAX_CONTENT_SUMMARY_CHARS],
+                "created_at": int(time.time()),
+            },
+        )
+        return int(cur.lastrowid or 0)
 
     def get_recycle_entry(self, entry_id: int) -> dict[str, Any] | None:
         with self._lock:
@@ -446,6 +562,52 @@ class Store:
                 "UPDATE recycle_bin SET deleted=1, deleted_msg_ids_json=? WHERE id=?",
                 (json.dumps(deleted_msg_ids), entry_id),
             )
+
+    def append_recycle_content(self, entry_id: int, text: str) -> bool:
+        """Add text to an archive entry. Returns False once the entry is full, so one sender cannot grow it forever."""
+        with self._lock, self._conn:
+            return self._append_content(entry_id, text)
+
+    def _append_content(self, entry_id: int, text: str) -> bool:
+        row = self._conn.execute("SELECT content_summary FROM recycle_bin WHERE id=?", (entry_id,)).fetchone()
+        if not row or not text:
+            return False
+        merged = f"{row['content_summary'] or ''}\n{text}".strip()
+        if len(merged) > MAX_CONTENT_SUMMARY_CHARS:
+            return False
+        self._conn.execute("UPDATE recycle_bin SET content_summary=? WHERE id=?", (merged, entry_id))
+        return True
+
+    def add_recycle_message(self, entry_id: int, message_id: int, text: str) -> bool:
+        """Attach one more withheld message to an entry, so that restoring the entry restores it too.
+
+        Returns False once the automatic ban is over: whoever lifted it did not see this message in the entry."""
+        with self._lock, self._conn:
+            row = self._conn.execute(
+                """
+                SELECT r.deleted_msg_ids_json FROM recycle_bin r
+                JOIN peer_states p ON p.owner_user_id=r.owner_user_id AND p.peer_id=r.peer_id
+                WHERE r.id=? AND p.status='blocked' AND p.trust_reason='auto_spam_ban'
+                """,
+                (entry_id,),
+            ).fetchone()
+            if not row:
+                return False
+            ids = json.loads(row["deleted_msg_ids_json"] or "[]")
+            if message_id not in ids:
+                ids.append(message_id)
+            self._conn.execute(
+                "UPDATE recycle_bin SET deleted_msg_ids_json=? WHERE id=?", (json.dumps(ids), entry_id)
+            )
+            self._append_content(entry_id, text)
+            return True
+
+    def latest_recycle_id(self, owner_user_id: int, peer_id: int) -> int | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT MAX(id) AS id FROM recycle_bin WHERE owner_user_id=? AND peer_id=?", (owner_user_id, peer_id)
+            ).fetchone()
+            return int(row["id"]) if row and row["id"] is not None else None
 
     def list_recent_recycle(self, owner_user_id: int, limit: int = 10) -> list[dict[str, Any]]:
         with self._lock:
@@ -624,6 +786,14 @@ class Store:
             )
             return True, new_calls
 
+    def refund_llm_quota(self, owner_user_id: int, day_key: str) -> None:
+        """Give back a call that was counted but never made."""
+        with self._lock, self._conn:
+            self._conn.execute(
+                "UPDATE llm_daily_usage SET calls=calls-1 WHERE owner_user_id=? AND day_key=? AND calls>0",
+                (owner_user_id, day_key),
+            )
+
     def set_user_api_config(
         self,
         owner_user_id: int,
@@ -741,19 +911,28 @@ class Store:
                 """,
                 (int(bot_id), int(owner_user_id), int(owner_msg_id), int(peer_id), int(peer_msg_id), now),
             )
-            row = self._conn.execute("SELECT COUNT(*) AS cnt FROM relay_messages").fetchone()
-            if row and int(row["cnt"]) > max_rows:
-                self._conn.execute(
-                    """
-                    DELETE FROM relay_messages
-                    WHERE rowid NOT IN (
-                        SELECT rowid FROM relay_messages
-                        ORDER BY created_at DESC, rowid DESC
-                        LIMIT ?
-                    )
-                    """,
-                    (max_rows,),
-                )
+            self._prune_relay_messages(int(bot_id), int(owner_user_id), int(max_rows))
+
+    def _prune_relay_messages(self, bot_id: int, owner_user_id: int, max_rows: int) -> None:
+        """Cap reply mappings per bot, so a busy bot never evicts another bot's. Counting is amortised."""
+        key = (bot_id, owner_user_id)
+        due = self._relay_saves_since_prune.get(key, max_rows) + 1
+        if due < min(200, max(1, max_rows // 100)):
+            self._relay_saves_since_prune[key] = due
+            return
+        self._relay_saves_since_prune[key] = 0
+        self._conn.execute(
+            """
+            DELETE FROM relay_messages
+            WHERE rowid IN (
+                SELECT rowid FROM relay_messages
+                WHERE bot_id=? AND owner_user_id=?
+                ORDER BY created_at DESC, owner_msg_id DESC
+                LIMIT -1 OFFSET ?
+            )
+            """,
+            (bot_id, owner_user_id, max_rows),
+        )
 
     def get_relay_mapping(
         self,

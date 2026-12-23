@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from concurrent.futures import ThreadPoolExecutor
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import html
@@ -14,14 +14,19 @@ from typing import TYPE_CHECKING, Any
 import urllib.error
 
 from detector import (
+    MAX_IMAGES_PER_REVIEW,
     LLMResponseParseError,
     Verdict,
+    alert_only,
     apply_post_llm_guardrails,
     build_snippet,
+    content_fingerprint,
     extract_signals,
     fast_rule_check,
+    is_service_message,
     mask_api_key,
 )
+from dispatch import KeyedSerialExecutor, RecentValues
 from tg_api import TelegramAPIError
 
 if TYPE_CHECKING:
@@ -205,12 +210,17 @@ def _format_relative_time(ts: int, now: int | None = None) -> str:
     return datetime.fromtimestamp(int(ts), _TZ_UTC8).strftime("%m-%d")
 
 
+# "/start <payload>" from a deep link carries only these characters.
+_START_PAYLOAD_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
+
+
 @dataclass
 class _BurstItem:
     msg: dict[str, Any]
     sender: dict[str, Any]
     msg_id: int
     is_edited: bool
+    settled: bool = False  # forwarded, or withheld by a spam verdict
 
 
 @dataclass
@@ -260,6 +270,7 @@ def _merge_burst_signals(signals_list: list[dict[str, Any]]) -> dict[str, Any]:
     merged: dict[str, Any] = {
         "text": _join_unique_or_lines("text"),
         "extra_text": _join_unique_or_lines("extra_text"),
+        "reference_text": _join_unique_or_lines("reference_text"),
         "sticker_info": _first_nonempty("sticker_info", None),
         "contact_info": _join_unique_or_lines("contact_info"),
         "checklist_info": _join_unique_or_lines("checklist_info"),
@@ -269,13 +280,24 @@ def _merge_burst_signals(signals_list: list[dict[str, Any]]) -> dict[str, Any]:
         "forward_info": "; ".join(dict.fromkeys(str(s.get("forward_info") or "") for s in signals_list if s.get("forward_info"))),
         "via_bot": _first_nonempty("via_bot", ""),
         "inline_buttons": list(dict.fromkeys(b for s in signals_list for b in (s.get("inline_buttons") or [])))[:8],
+        "has_url_button": any(bool(s.get("has_url_button")) for s in signals_list),
         "media_kind": non_text_media or "text",
         "photo_file_id": _first_nonempty("photo_file_id", ""),
+        "photo_from_reference": all(
+            bool(s.get("photo_from_reference")) for s in signals_list if s.get("photo_file_id")
+        ),
         "sender_name": _last_nonempty("sender_name", "Unknown"),
         "sender_username": _last_nonempty("sender_username", None),
         "sender_bio": _last_nonempty("sender_bio", ""),
         "is_premium": any(bool(s.get("is_premium")) for s in signals_list),
     }
+    # An ad poster behind a harmless first picture must be seen as well.
+    photo_ids = list(dict.fromkeys(s["photo_file_id"] for s in signals_list if s.get("photo_file_id")))
+    merged["extra_photo_file_ids"] = photo_ids[1:MAX_IMAGES_PER_REVIEW]
+    # Keep image provenance separate from the guardrail for the entire batch.
+    merged["reference_photo_ids"] = [
+        s["photo_file_id"] for s in signals_list if s.get("photo_file_id") and s.get("photo_from_reference")
+    ]
     for s in reversed(signals_list):
         if "owner_whitelist_keywords" in s:
             merged["owner_whitelist_keywords"] = s["owner_whitelist_keywords"]
@@ -308,10 +330,15 @@ class RelayBotService:
         self._last_relayed_at: float = 0.0
         self._seen_cold_msg_ids: dict[int, list[int]] = {}
         self._burst_lock = threading.Lock()
+        self._flush_lock = threading.Lock()
         self._burst_stopped = False
         self._pending_bursts: dict[int, _PendingBurst] = {}
-        self._peer_locks_guard = threading.Lock()
-        self._peer_locks: dict[int, threading.Lock] = {}
+        self._active_batches = 0
+        self._batches_done = threading.Condition()
+        self._resent_entries: dict[int, set[int]] = {}
+        self._handled_content = RecentValues(5000)
+        self._spam_entries = RecentValues(_MAX_TRACKED_COLD_PEERS)  # peer -> (spam entry of this bot, status_rev of its ban)
+        self._waiting_batches: dict[int, tuple[int, list[_BurstItem]]] = {}  # taken off hold, no peer lock yet
 
     def _bot_id(self) -> int:
         return int(self.bot_info.get("id") or 0)
@@ -398,7 +425,9 @@ class RelayBotService:
         except Exception as exc:
             LOG.debug("Relay getChat(%s) failed: %s", peer_id, exc)
             if cache_fallback:
-                store.cache_peer_profile(self.owner_user_id, peer_id, fallback)
+                if peer["profile"]:
+                    return peer["profile"]
+                store.cache_peer_profile(self.owner_user_id, peer_id, fallback, age_sec=21600 - 60)
             return fallback
 
     def _resolve_peer_display(
@@ -543,37 +572,59 @@ class RelayBotService:
                     del seen_list[:-_MAX_SEEN_IDS_PER_PEER]
             return already_seen
 
-    def _get_peer_lock(self, peer_id: int) -> threading.Lock:
-        with self._peer_locks_guard:
-            lock = self._peer_locks.get(peer_id)
-            if lock is None:
-                if len(self._peer_locks) >= _MAX_TRACKED_COLD_PEERS:
-                    for cand_id in list(self._peer_locks.keys()):
-                        cand_lock = self._peer_locks[cand_id]
-                        if cand_lock.acquire(blocking=False):
-                            try:
-                                self._peer_locks.pop(cand_id, None)
-                            finally:
-                                cand_lock.release()
-                            break
-                lock = threading.Lock()
-                self._peer_locks[peer_id] = lock
-            return lock
+    def _get_peer_lock(self, peer_id: int) -> AbstractContextManager[None]:
+        # Shared with the business flow and other relay bots: they all write the same peer record.
+        return self.adblock.review_locks.hold((self.owner_user_id, int(peer_id)))
 
-    def cancel_pending_bursts(self) -> None:
+    def _take_pending_bursts(self) -> list[tuple[int, _PendingBurst]]:
         with self._burst_lock:
             self._burst_stopped = True
-            pending = list(self._pending_bursts.values())
+            pending = list(self._pending_bursts.items())
             self._pending_bursts.clear()
-        for burst in pending:
+        for _peer_id, burst in pending:
             if burst.timer is not None:
                 burst.timer.cancel()
+        return pending
 
-    def _enqueue_cold_burst(self, peer_id: int, item: _BurstItem) -> None:
+    def cancel_pending_bursts(self) -> None:
+        """Discard held messages. For shutdown use flush_pending_bursts, which delivers them."""
+        self._take_pending_bursts()
+
+    def flush_pending_bursts(self, timeout: float = 20.0) -> bool:
+        """Stop holding messages and settle the held ones by the fast rules only, so stopping never loses any."""
+        # The manager can drain while the poll loop is still dispatching its last accepted updates.
+        with self._flush_lock:
+            return self._flush_held(timeout)
+
+    def _flush_held(self, timeout: float) -> bool:
+        pending = [(peer_id, burst.items) for peer_id, burst in self._take_pending_bursts()]
+        with self._burst_lock:
+            # Batches still waiting for a running review are taken over; their threads then find nothing to do.
+            pending = list(self._waiting_batches.values()) + pending
+            self._waiting_batches.clear()
+        if not pending:
+            return True
+        pool = KeyedSerialExecutor(8, f"rly-flush-{self.owner_user_id}")
+        for peer_id, items in pending:
+            if self.adblock.review_locks.is_busy((self.owner_user_id, peer_id)):
+                # A review of this peer is still waiting for the model. There is no time for that: deliver as is.
+                pool.submit(peer_id, self._deliver_unsettled, peer_id, items)
+            else:
+                # A worker that missed its claim still pops id(items) in finally. Use a fresh claim.
+                pool.submit(peer_id, self._safe_process_batch, peer_id, list(items))
+        return pool.shutdown(max(0.0, timeout))
+
+    def wait_idle(self, timeout: float) -> bool:
+        """Wait until batches already being reviewed have been delivered or archived."""
+        with self._batches_done:
+            return self._batches_done.wait_for(lambda: self._active_batches == 0, max(0.0, timeout))
+
+    def _enqueue_cold_burst(self, peer_id: int, item: _BurstItem) -> bool:
+        """Hold a message for merging. Returns False once stopping: the caller must process it right away."""
         flush_items: list[_BurstItem] | None = None
         with self._burst_lock:
             if self._burst_stopped:
-                return
+                return False
             now = time.monotonic()
             burst = self._pending_bursts.get(peer_id)
             if burst is None:
@@ -593,6 +644,7 @@ class RelayBotService:
             if delay <= 0.005:
                 popped = self._pending_bursts.pop(peer_id, None)
                 flush_items = list(popped.items) if popped else list(burst.items)
+                self._waiting_batches[id(flush_items)] = (peer_id, flush_items)
             else:
                 gen = burst.generation
                 timer = threading.Timer(delay, self._on_burst_timer, args=(peer_id, gen))
@@ -604,9 +656,11 @@ class RelayBotService:
             threading.Thread(
                 target=self._safe_process_batch,
                 args=(peer_id, flush_items),
+                kwargs={"registered": True},
                 daemon=True,
                 name=f"rly-burst-{self.owner_user_id}-{peer_id}",
             ).start()
+        return True
 
     def _on_burst_timer(self, peer_id: int, expected_gen: int) -> None:
         with self._burst_lock:
@@ -614,13 +668,65 @@ class RelayBotService:
             if burst is None or burst.generation != expected_gen:
                 return
             self._pending_bursts.pop(peer_id, None)
-        self._safe_process_batch(peer_id, burst.items)
+            self._waiting_batches[id(burst.items)] = (peer_id, burst.items)
+        self._safe_process_batch(peer_id, burst.items, registered=True)
 
-    def _safe_process_batch(self, peer_id: int, items: list[_BurstItem]) -> None:
+    def _safe_process_batch(
+        self,
+        peer_id: int,
+        items: list[_BurstItem],
+        *,
+        already_seen_first: bool | None = None,
+        registered: bool = False,
+    ) -> None:
+        with self._batches_done:
+            self._active_batches += 1
+        if not registered:
+            with self._burst_lock:
+                self._waiting_batches[id(items)] = (peer_id, items)
         try:
-            self._process_stranger_batch(peer_id, items)
+            self._process_stranger_batch(peer_id, items, _already_seen_first=already_seen_first)
         except Exception:
             LOG.exception("Unhandled error processing relay burst for peer %s", peer_id)
+            try:
+                self._deliver_unsettled(peer_id, items)
+            except Exception:
+                LOG.exception("Could not deliver messages of peer %s after an error", peer_id)
+        finally:
+            self._claim_batch(items)
+            with self._batches_done:
+                self._active_batches -= 1
+                self._batches_done.notify_all()
+
+    def _claim_batch(self, items: list[_BurstItem]) -> bool:
+        """True for the one thread that may process a waiting batch."""
+        with self._burst_lock:
+            return self._waiting_batches.pop(id(items), None) is not None
+
+    def _withhold_with_entry(self, peer_id: int, items: list[_BurstItem], status_rev: int) -> None:
+        """These arrived before the automatic ban. Attach them to its record, so "误拦加白" brings them back as well.
+
+        If this bot did not make the current ban, there is no such record and the owner gets to see them."""
+        entry_id, ban_rev = self._spam_entries.get(peer_id) or (None, -1)
+        if ban_rev != status_rev:
+            entry_id = None
+        for it in items:
+            snippet = build_snippet(extract_signals(it.msg, {}))[:300]
+            if entry_id is None or not self.adblock.store.add_recycle_message(entry_id, it.msg_id, snippet):
+                self._forward_batch_to_owner(peer_id, [it], set_active_peer=False)
+            it.settled = True
+
+    def _deliver_unsettled(self, peer_id: int, items: list[_BurstItem]) -> None:
+        """After an internal error, pass on what was neither forwarded nor withheld as spam."""
+        rest = [it for it in items if not it.settled]
+        if not rest:
+            return
+        peer = self.adblock.store.get_peer(self.owner_user_id, peer_id)
+        if peer["status"] != "blocked":
+            self._forward_batch_to_owner(peer_id, rest)
+        elif peer["trust_reason"] == "auto_spam_ban":
+            # Not part of any record, so the owner must at least see it.
+            self._forward_batch_to_owner(peer_id, rest, set_active_peer=False)
 
     def _forward_batch_to_owner(
         self,
@@ -632,6 +738,7 @@ class RelayBotService:
         set_active_peer: bool = True,
     ) -> None:
         for it in items:
+            it.settled = True
             self._forward_to_owner(
                 peer_id,
                 it.msg_id,
@@ -651,21 +758,43 @@ class RelayBotService:
         *,
         is_edited: bool,
     ) -> None:
+        if is_service_message(msg):
+            return
+        fingerprint = content_fingerprint(msg)
+        if is_edited and self._handled_content.matches((peer_id, msg_id), fingerprint):
+            return  # nothing visible changed; forwarding it again would only repeat the message
+        self._handled_content.remember((peer_id, msg_id), fingerprint)
+        store = self.adblock.store
+        try:
+            peer = store.get_peer(self.owner_user_id, peer_id)
+        except Exception:
+            LOG.exception("Could not look up peer %s; forwarding message %s unreviewed", peer_id, msg_id)
+            self._forward_to_owner(
+                peer_id, msg_id, msg_sender=sender, set_active_peer=False, preview=_build_relay_preview(msg)
+            )
+            return
         text = str(msg.get("text") or "").strip()
         cmd = text.split(None, 1)[0].split("@", 1)[0].lower() if text.startswith("/") else ""
-        if not is_edited and cmd == "/start":
+        if not is_edited and cmd == "/start" and peer["status"] != "blocked":
             self._safe_send(
                 peer_id,
                 html.escape(self._get_welcome_text()),
                 disable_notification=False,
             )
-            return
+            rest = text.split(None, 1)[1] if len(text.split(None, 1)) > 1 else ""
+            if not rest or _START_PAYLOAD_RE.fullmatch(rest):
+                return  # otherwise a question follows the command: treat it like any message
 
-        store = self.adblock.store
-        peer = store.get_peer(self.owner_user_id, peer_id)
         if peer["status"] == "blocked":
             LOG.info("Relay ignored message %s from blacklisted peer %s", msg_id, peer_id)
             return
+        item = _BurstItem(msg=msg, sender=sender, msg_id=msg_id, is_edited=is_edited)
+        # Either join the earlier batch or let shutdown finish delivering it before sending this one.
+        with self._flush_lock:
+            if is_edited and self._replace_held_message(peer_id, item):
+                return  # the original has not been reviewed yet; only its final wording matters
+            if not is_edited and self._join_pending_burst(peer_id, item):
+                return  # earlier messages are still held; joining them keeps the order
         if peer["status"] == "trusted":
             self._forward_to_owner(
                 peer_id,
@@ -678,20 +807,52 @@ class RelayBotService:
 
         already_seen = self._track_cold_msg(peer_id, msg_id)
         if not (is_edited and already_seen) and int(peer["incoming_count"]) >= self.adblock.cold_start_max_messages:
-            self._forward_to_owner(
-                peer_id,
-                msg_id,
-                msg_sender=sender,
-                profile=peer["profile"],
-                preview=_build_relay_preview(msg),
-            )
+            # Past the review window. If the earlier messages are still under review, queue up behind them on the
+            # burst thread; this worker is needed for other people's messages.
+            # Not as an edit: that would have the model judge a message which is past the window.
+            queued = _BurstItem(msg=msg, sender=sender, msg_id=msg_id, is_edited=False)
+            if self.adblock.review_locks.is_busy((self.owner_user_id, peer_id)) and self._enqueue_cold_burst(
+                peer_id, queued
+            ):
+                return
+            self._forward_batch_to_owner(peer_id, [item], profile=peer["profile"])
             return
 
-        item = _BurstItem(msg=msg, sender=sender, msg_id=msg_id, is_edited=is_edited)
-        if self.burst_window_sec > 0.0 and not is_edited:
-            self._enqueue_cold_burst(peer_id, item)
+        if self.burst_window_sec > 0.0 and not is_edited and self._enqueue_cold_burst(peer_id, item):
             return
-        self._process_stranger_batch(peer_id, [item], _already_seen_first=already_seen)
+        if is_edited and self.adblock.review_locks.is_busy((self.owner_user_id, peer_id)):
+            # Hand off before spawning so shutdown sees the edit even if the thread hasn't run yet.
+            edit_items = [item]
+            with self._burst_lock:
+                stopped = self._burst_stopped
+                if not stopped:
+                    self._waiting_batches[id(edit_items)] = (peer_id, edit_items)
+            if stopped:
+                self._deliver_unsettled(peer_id, edit_items)
+                return
+            threading.Thread(
+                target=self._safe_process_batch,
+                args=(peer_id, edit_items),
+                kwargs={"already_seen_first": already_seen, "registered": True},
+                daemon=True,
+                name=f"rly-edit-{self.owner_user_id}-{peer_id}",
+            ).start()
+            return
+        self._safe_process_batch(peer_id, [item], already_seen_first=already_seen)
+
+    def _replace_held_message(self, peer_id: int, item: _BurstItem) -> bool:
+        with self._burst_lock:
+            burst = self._pending_bursts.get(peer_id)
+            for held in burst.items if burst else ():
+                if held.msg_id == item.msg_id:
+                    held.msg = item.msg
+                    return True
+        return False
+
+    def _join_pending_burst(self, peer_id: int, item: _BurstItem) -> bool:
+        with self._burst_lock:
+            held = peer_id in self._pending_bursts
+        return held and self._enqueue_cold_burst(peer_id, item)
 
     def _process_stranger_batch(
         self,
@@ -702,11 +863,17 @@ class RelayBotService:
     ) -> None:
         if not items:
             return
+        from main import _OUTREACH_NOTE, compose_archive
+
         store = self.adblock.store
         with self._get_peer_lock(peer_id):
+            if not self._claim_batch(items):
+                return  # delivered by flush_pending_bursts while this thread was waiting
             peer = store.get_peer(self.owner_user_id, peer_id)
             if peer["status"] == "blocked":
-                LOG.info("Relay ignored %d message(s) from blacklisted peer %s", len(items), peer_id)
+                if peer["trust_reason"] == "auto_spam_ban":
+                    self._withhold_with_entry(peer_id, items, int(peer["status_rev"]))
+                LOG.info("Relay withheld %d message(s) from blacklisted peer %s", len(items), peer_id)
                 return
             if peer["status"] == "trusted":
                 self._forward_batch_to_owner(peer_id, items, profile=peer["profile"])
@@ -715,6 +882,7 @@ class RelayBotService:
                 self._forward_batch_to_owner(peer_id, items, profile=peer["profile"])
                 return
 
+            status_rev = int(peer["status_rev"])
             profile = self._get_peer_profile(peer_id, items[-1].sender)
             base_context = list(peer["recent_context"])
             owner_keywords = self.adblock._get_user_keywords(self.owner_user_id)
@@ -749,6 +917,11 @@ class RelayBotService:
 
             signals_list = [sig for _it, sig, _snippet in extracted]
             merged_signals = _merge_burst_signals(signals_list)
+            # Same promise as for a single message: if every part would have passed, nothing is withheld.
+            merged_signals["instant_pass_withheld"] = any(s.get("instant_pass_withheld") for s in signals_list) and all(
+                s.get("instant_pass_withheld") or (v is not None and v.verdict == "ham")
+                for s, v in zip(signals_list, item_verdicts)
+            )
 
             spam_fast = next(
                 (v for v in item_verdicts if v is not None and v.verdict == "spam" and v.confidence >= self.adblock.spam_confidence),
@@ -758,6 +931,8 @@ class RelayBotService:
                 verdict: Verdict | None = spam_fast
             elif all(v is not None and v.verdict == "ham" for v in item_verdicts):
                 verdict = item_verdicts[-1]
+            elif self._burst_stopped:
+                verdict = None  # shutting down: deliver now instead of risking the message on a model call
             else:
                 verdict = self._classify_with_fallback(peer_id, merged_signals, peer["recent_context"])
 
@@ -769,53 +944,58 @@ class RelayBotService:
                 LOG.info("Relay skipping verdict for peer %s (owner replied while LLM was running)", peer_id)
                 self._forward_batch_to_owner(peer_id, items, profile=profile)
                 return
-            if verdict is None:
+            if verdict is None or int(latest_peer["status_rev"]) != status_rev:
+                # No verdict, or the owner reset this peer while it was being made.
                 self._forward_batch_to_owner(peer_id, items, profile=profile)
                 return
 
             deleted_ids = [it.msg_id for it in items if it.msg_id]
-            content_log = "\n".join(peer["recent_context"]) or extracted[-1][2]
+            content_log = compose_archive(base_context, "\n".join(snippet for _it, _sig, snippet in extracted))
 
+            entry = {
+                "connection_id": RELAY_CONNECTION_ID,
+                "peer_name": merged_signals["sender_name"],
+                "peer_username": merged_signals["sender_username"],
+                "peer_bio": merged_signals["sender_bio"],
+                "category": verdict.category,
+                "confidence": verdict.confidence,
+                "reason": verdict.reason_zh,
+                "deleted_msg_ids": deleted_ids,
+                "content_summary": content_log,
+            }
+            auto_banned = False
+            entry_id: int | None = None
             if verdict.verdict == "spam" and verdict.confidence >= self.adblock.spam_confidence:
-                self._clear_active_peer_if_matches(peer_id)
-                auto_banned = False
-                if self.adblock._is_auto_ban_enabled(self.owner_user_id):
-                    store.set_peer_status(self.owner_user_id, peer_id, "blocked", "auto_spam_ban")
-                    auto_banned = True
-                    LOG.info("Relay auto-blacklisted spam peer %s for owner %s", peer_id, self.owner_user_id)
-                entry_id = store.add_recycle_entry(
-                    owner_user_id=self.owner_user_id,
-                    connection_id=RELAY_CONNECTION_ID,
-                    peer_id=peer_id,
-                    peer_name=merged_signals["sender_name"],
-                    peer_username=merged_signals["sender_username"],
-                    peer_bio=merged_signals["sender_bio"],
-                    verdict="spam",
-                    category=verdict.category,
-                    confidence=verdict.confidence,
-                    reason=verdict.reason_zh,
-                    deleted=True,
-                    deleted_msg_ids=deleted_ids,
-                    content_summary=content_log,
+                auto_banned = self.adblock._is_auto_ban_enabled(self.owner_user_id)
+                # Atomic: loses against any manual decision made since this review started.
+                entry_id = store.record_spam(
+                    self.owner_user_id, peer_id, status_rev, ban=auto_banned, deleted=True, **entry
                 )
+                if entry_id is not None:
+                    LOG.info("Relay withheld spam of peer %s for owner %s (ban=%s)", peer_id, self.owner_user_id, auto_banned)
+                elif self.adblock._is_outreach(self.owner_user_id, peer_id):
+                    verdict = alert_only(verdict, _OUTREACH_NOTE)
+                else:
+                    LOG.info("Relay skipping late spam verdict for peer %s (status changed meanwhile)", peer_id)
+                    if store.get_peer(self.owner_user_id, peer_id)["status"] != "blocked":
+                        self._forward_batch_to_owner(peer_id, items, profile=profile)
+                    return
+            if entry_id is not None:
+                for it in items:
+                    it.settled = True
+                if auto_banned:
+                    self._spam_entries.remember(peer_id, (entry_id, status_rev + 1))
+                try:
+                    self._clear_active_peer_if_matches(peer_id)
+                except Exception:
+                    LOG.exception("Could not clear the active peer %s", peer_id)  # the record stands, so go on
                 self._notify_recycle_card(entry_id, verdict, merged_signals, content_log, peer_id, auto_banned=auto_banned)
                 return
 
             if verdict.verdict in ("spam", "suspicious") and verdict.confidence >= self.adblock.suspicious_confidence:
+                entry["reason"] = verdict.reason_zh
                 entry_id = store.add_recycle_entry(
-                    owner_user_id=self.owner_user_id,
-                    connection_id=RELAY_CONNECTION_ID,
-                    peer_id=peer_id,
-                    peer_name=merged_signals["sender_name"],
-                    peer_username=merged_signals["sender_username"],
-                    peer_bio=merged_signals["sender_bio"],
-                    verdict="suspicious",
-                    category=verdict.category,
-                    confidence=verdict.confidence,
-                    reason=verdict.reason_zh,
-                    deleted=False,
-                    deleted_msg_ids=deleted_ids,
-                    content_summary=content_log,
+                    self.owner_user_id, peer_id=peer_id, verdict="suspicious", deleted=False, **entry
                 )
                 self._forward_batch_to_owner(
                     peer_id,
@@ -835,7 +1015,7 @@ class RelayBotService:
         signals: dict[str, Any],
         recent_context: list[str],
     ) -> Verdict | None:
-        from main import _today_key
+        from main import NoFreeLLMSlot, _today_key
 
         owner_id = self.owner_user_id
         store = self.adblock.store
@@ -875,9 +1055,20 @@ class RelayBotService:
                 image_bytes = self.relay_tg.download_file_bytes(signals["photo_file_id"])
             except Exception as exc:
                 LOG.warning("Relay photo download failed for %s: %s", peer_id, exc)
+        references = signals.get("reference_photo_ids", ())
+        source_flags = [signals["photo_file_id"] in references or bool(signals.get("photo_from_reference"))]
+        extra_images: list[bytes] = []
+        for file_id in signals.get("extra_photo_file_ids") or []:
+            try:
+                extra_images.append(self.relay_tg.download_file_bytes(file_id))
+                source_flags.append(file_id in references)
+            except Exception as exc:
+                LOG.warning("Relay photo download failed for %s: %s", peer_id, exc)
+        signals = {**signals, "extra_images": extra_images, "image_from_reference": source_flags}
 
         try:
-            verdict = clf.classify(signals, recent_context, image_bytes)
+            with self.adblock.llm_slot(owner_id):
+                verdict = clf.classify(signals, recent_context, image_bytes)
             if engine_kind == "byok":
                 store.increment_daily_byok_usage(owner_id, _today_key())
             guarded = apply_post_llm_guardrails(
@@ -909,6 +1100,12 @@ class RelayBotService:
                 verdict.reason_zh,
             )
             return verdict
+        except NoFreeLLMSlot:
+            LOG.warning("Relay: no free LLM slot for owner=%s; forwarding peer %s unreviewed", owner_id, peer_id)
+            if engine_kind != "byok":
+                store.refund_llm_quota(owner_id, _today_key())
+            self.adblock.notify_reviews_skipped(owner_id, owner_id)
+            return None
         except Exception as exc:
             is_parse_err = isinstance(exc, (LLMResponseParseError, ValueError)) and not isinstance(
                 exc, urllib.error.HTTPError
@@ -957,9 +1154,38 @@ class RelayBotService:
             )
         except Exception as exc:
             LOG.error("Relay forwardMessage failed for peer %s msg %s: %s", peer_id, msg_id, exc)
+            self._send_undelivered_notice(peer_id, msg_id, msg_sender=msg_sender, profile=profile, preview=preview)
             return None
 
-        fwd_msg_id = int((fwd or {}).get("message_id") or 0)
+        try:
+            self._after_forward(
+                fwd or {},
+                peer_id,
+                msg_id,
+                msg_sender=msg_sender,
+                profile=profile,
+                suppress_header=suppress_header,
+                set_active_peer=set_active_peer,
+                preview=preview,
+            )
+        except Exception:
+            # The message itself has arrived; a failed write must not stop the ones behind it.
+            LOG.exception("Relay bookkeeping failed for peer %s msg %s", peer_id, msg_id)
+        return fwd
+
+    def _after_forward(
+        self,
+        fwd: dict[str, Any],
+        peer_id: int,
+        msg_id: int,
+        *,
+        msg_sender: dict[str, Any] | None,
+        profile: dict[str, Any] | None,
+        suppress_header: bool,
+        set_active_peer: bool,
+        preview: str,
+    ) -> None:
+        fwd_msg_id = int(fwd.get("message_id") or 0)
         if fwd_msg_id:
             self.adblock.store.save_relay_mapping(
                 fwd_msg_id,
@@ -969,11 +1195,11 @@ class RelayBotService:
                 bot_id=self._bot_id(),
             )
 
-        origin = (fwd or {}).get("forward_origin")
+        origin = fwd.get("forward_origin")
         if isinstance(origin, dict):
             is_hidden_forward = origin.get("type") != "user"
         else:
-            is_hidden_forward = "forward_from" not in (fwd or {})
+            is_hidden_forward = "forward_from" not in fwd
 
         now_mono = time.monotonic()
         with self._lock:
@@ -1010,7 +1236,35 @@ class RelayBotService:
                 is_hidden_forward=is_hidden_forward,
                 is_active_target=set_active_peer,
             )
-        return fwd
+
+    def _send_undelivered_notice(
+        self,
+        peer_id: int,
+        peer_msg_id: int,
+        *,
+        msg_sender: dict[str, Any] | None,
+        profile: dict[str, Any] | None,
+        preview: str,
+    ) -> None:
+        """Telegram refused the forward: show the text instead, and keep the card answerable by reply."""
+        prof = profile or self._get_peer_profile(peer_id, msg_sender or {})
+        name, username = self._resolve_peer_display(peer_id, prof)
+        sent = self._safe_send(
+            self.owner_user_id,
+            f"⚠️ <b>有一条消息转发失败</b>，来自 {self.adblock._format_peer_link(peer_id, name, username)}\n"
+            f"<blockquote>{html.escape(preview or '[消息]')}</blockquote>\n"
+            "可直接<b>回复</b>此卡片回信。",
+            disable_notification=False,
+        )
+        card_mid = int((sent or {}).get("message_id") or 0)
+        if card_mid:
+            self.adblock.store.save_relay_mapping(
+                card_mid,
+                peer_id,
+                peer_msg_id,
+                owner_user_id=self.owner_user_id,
+                bot_id=self._bot_id(),
+            )
 
     def _send_sender_header_card(
         self,
@@ -1076,7 +1330,7 @@ class RelayBotService:
         *,
         auto_banned: bool,
     ) -> None:
-        from main import CATEGORY_LABELS
+        from main import CATEGORY_LABELS, clip_middle
 
         title = (
             "🛡️ <b>双向传话已拦截广告并自动拉黑</b>"
@@ -1102,7 +1356,7 @@ class RelayBotService:
             f"💡 <b>原因</b>：{html.escape(verdict.reason_zh)}\n"
             f"{auto_ban_line}"
             f"📦 <b>回收站存档 #{entry_id}</b>：\n"
-            f"<blockquote expandable>{html.escape(content_log[:1500])}</blockquote>"
+            f"<blockquote expandable>{html.escape(clip_middle(content_log, 1500))}</blockquote>"
         )
         markup = {
             "inline_keyboard": [
@@ -1123,7 +1377,7 @@ class RelayBotService:
         peer_id: int,
         peer_msg_id: int,
     ) -> None:
-        from main import CATEGORY_LABELS
+        from main import CATEGORY_LABELS, clip_middle
 
         cat_label = CATEGORY_LABELS.get(verdict.category, verdict.category)
         text = (
@@ -1131,7 +1385,7 @@ class RelayBotService:
             f"{self.adblock._format_peer_header(signals['sender_name'], signals['sender_username'], peer_id, signals['sender_bio'])}\n"
             f"🏷️ <b>类型</b>：{html.escape(cat_label)}（置信度 {int(verdict.confidence * 100)}%）\n"
             f"💡 <b>原因</b>：{html.escape(verdict.reason_zh)}\n"
-            f"<blockquote expandable>{html.escape(content_log[:1200])}</blockquote>"
+            f"<blockquote expandable>{html.escape(clip_middle(content_log, 1200))}</blockquote>"
         )
         markup = {
             "inline_keyboard": [
@@ -1158,8 +1412,9 @@ class RelayBotService:
         reply_to = msg.get("reply_to_message")
 
         if text.startswith("/"):
-            cmd_token, _, rest = text.partition(" ")
-            cmd = cmd_token.split("@", 1)[0].lower()
+            head = text.split(None, 1)  # also splits "/setwelcome" from text starting on the next line
+            rest = head[1] if len(head) > 1 else ""
+            cmd = head[0].split("@", 1)[0].lower()
             if cmd in ("/start", "/status"):
                 self._send_status_card()
                 return
@@ -1405,10 +1660,14 @@ class RelayBotService:
             )
             return
 
+        # Save the decision first: looking up the name can take a network round trip.
+        if cmd == "/ban":
+            store.set_peer_status(self.owner_user_id, target_id, "blocked", "cmd_ban")
+        else:
+            store.set_peer_status(self.owner_user_id, target_id, "trusted", "cmd_allow")
         name, username = self._resolve_peer_display(target_id)
         link = self.adblock._format_peer_link(target_id, name, username)
         if cmd == "/ban":
-            store.set_peer_status(self.owner_user_id, target_id, "blocked", "cmd_ban")
             self._clear_active_peer_if_matches(target_id)
             self._safe_send(
                 self.owner_user_id,
@@ -1416,7 +1675,6 @@ class RelayBotService:
                 disable_notification=False,
             )
         else:
-            store.set_peer_status(self.owner_user_id, target_id, "trusted", "cmd_allow")
             self._safe_send(
                 self.owner_user_id,
                 f"✅ 已将 {link} 加入共享白名单。",
@@ -1449,6 +1707,7 @@ class RelayBotService:
         switch_active: bool = False,
     ) -> None:
         store = self.adblock.store
+        status_rev = int(store.get_peer(self.owner_user_id, peer_id)["status_rev"])
         try:
             self.relay_tg.copy_message(peer_id, self.owner_user_id, msg_id)
         except TelegramAPIError as exc:
@@ -1459,17 +1718,19 @@ class RelayBotService:
             )
             return
         except Exception as exc:
+            # The answer got lost, not necessarily the message. Choosing to reply is a decision either way.
+            store.trust_after_reply(self.owner_user_id, peer_id, status_rev)
             self._safe_send(
                 self.owner_user_id,
-                f"⚠️ 回复发送异常：{html.escape(str(exc))}",
+                f"⚠️ 回复发送异常，未能确认是否送达，重发前请先核对：{html.escape(str(exc))}",
                 disable_notification=False,
             )
             return
 
+        if not store.trust_after_reply(self.owner_user_id, peer_id, status_rev):
+            LOG.info("Relay kept the owner's newer decision for peer %s", peer_id)
+            return
         peer = store.get_peer(self.owner_user_id, peer_id)
-        if peer["status"] != "trusted":
-            store.set_peer_status(self.owner_user_id, peer_id, "trusted", "owner_replied")
-            LOG.info("Relay auto-whitelisted peer %s (owner replied)", peer_id)
         prof = peer["profile"]
         if not prof:
             prof = self._get_peer_profile(peer_id, {}, cache_fallback=True)
@@ -1539,21 +1800,23 @@ class RelayBotService:
                 self.relay_tg.answer_callback_query(cb_id, "用户 ID 无效")
                 return
             peer_id = int(raw_id)
+            decision = {
+                "rly_allowp": ("trusted", "manual_allow"),
+                "rly_banp": ("blocked", "manual_ban"),
+            }.get(action, ("unknown", "btn_reset"))
+            store.set_peer_status(self.owner_user_id, peer_id, *decision)
             name, username = self._resolve_peer_display(peer_id)
             peer_link = self.adblock._format_peer_link(peer_id, name, username)
             if action == "rly_allowp":
-                store.set_peer_status(self.owner_user_id, peer_id, "trusted", "manual_allow")
                 new_status = "trusted"
                 status_label = "✅ 已加入共享白名单"
                 toast = "已加入白名单"
             elif action == "rly_banp":
-                store.set_peer_status(self.owner_user_id, peer_id, "blocked", "manual_ban")
                 self._clear_active_peer_if_matches(peer_id)
                 new_status = "blocked"
                 status_label = "🚫 已加入共享黑名单"
                 toast = "已加入黑名单"
             else:
-                store.set_peer_status(self.owner_user_id, peer_id, "unknown", "btn_reset")
                 new_status = "unknown"
                 status_label = "↩️ 已恢复默认审查"
                 toast = "已恢复默认"
@@ -1584,7 +1847,8 @@ class RelayBotService:
 
         if action == "rly_allow":
             store.set_peer_status(self.owner_user_id, peer_id, "trusted", "manual_allow")
-            self._set_active_peer_id(peer_id)
+            entry = store.get_recycle_entry(entry_id) or entry  # messages may have been attached until just now
+            prev_active = self._set_active_peer_id(peer_id)
             summary_lines = [ln.strip() for ln in str(entry.get("content_summary") or "").splitlines() if ln.strip()]
             allow_preview = _truncate_text(summary_lines[-1], 200) if summary_lines else ""
             raw_mids = entry.get("deleted_msg_ids") or []
@@ -1597,10 +1861,13 @@ class RelayBotService:
                 last_preview=allow_preview,
             )
             resend_note = ""
-            if entry["deleted"] and entry["deleted_msg_ids"]:
-                forwarded_any = False
-                for raw_mid in entry["deleted_msg_ids"]:
-                    target_mid = int(raw_mid)
+            resent = self._resent_entries.get(entry_id, set())
+            missing = [int(m) for m in entry["deleted_msg_ids"] or [] if int(m) not in resent]
+            if entry["deleted"] and entry["deleted_msg_ids"] and not missing:
+                resend_note = "（原消息此前已补发），"
+            elif entry["deleted"] and missing:
+                forwarded = 0
+                for target_mid in missing:
                     try:
                         fwd = self.relay_tg.forward_message(
                             self.owner_user_id,
@@ -1617,17 +1884,33 @@ class RelayBotService:
                                 owner_user_id=self.owner_user_id,
                                 bot_id=self._bot_id(),
                             )
-                        forwarded_any = True
+                        forwarded += 1
+                        resent = resent | {target_mid}
                     except Exception as exc:
                         LOG.warning("Relay resend after allow failed for peer %s msg %s: %s", peer_id, target_mid, exc)
-                resend_note = "并已补发原消息给你，" if forwarded_any else "（原消息补发失败，但"
-            if resend_note.startswith("（"):
+                if forwarded:
+                    if len(self._resent_entries) >= _MAX_TRACKED_COLD_PEERS:
+                        self._resent_entries.pop(next(iter(self._resent_entries)))
+                    self._resent_entries[entry_id] = resent
+                if forwarded == len(missing):
+                    resend_note = "并已补发原消息给你，"
+                elif forwarded:
+                    resend_note = f"并已补发 {forwarded}/{len(missing)} 条原消息（再点一次可补发其余），"
+                else:
+                    resend_note = "（原消息补发失败，但"
+            if resend_note.endswith("但"):
                 note = f"✅ 已将 {peer_link} 加入共享白名单{resend_note}后续消息将正常转发）。"
             else:
                 note = f"✅ 已将 {peer_link} 加入共享白名单{resend_note}后续消息不再拦截。"
+            if prev_active is not None and prev_active != peer_id:
+                note += "\n🎯 默认直发对象已切换为 TA。"
             follow_markup = {
                 "inline_keyboard": [[{"text": "↩️ 撤销加白", "callback_data": f"rly_reset:{entry_id}"}]]
             }
+            if len(resent) < len(entry["deleted_msg_ids"] or []) and entry["deleted"]:
+                follow_markup["inline_keyboard"][0].insert(
+                    0, {"text": "🔁 重试补发", "callback_data": f"rly_allow:{entry_id}"}
+                )
             toast = "已加白"
         elif action == "rly_ban":
             store.set_peer_status(self.owner_user_id, peer_id, "blocked", "manual_ban")
@@ -1650,10 +1933,12 @@ class RelayBotService:
             }
             toast = "已恢复默认"
 
+        from main import clip_middle
+
         old_html = (
             f"📦 <b>双向记录 #{entry_id}</b> | {peer_link}\n"
             f"🏷️ 原因：{html.escape(entry['reason'])}\n"
-            f"<blockquote expandable>{html.escape(entry['content_summary'][:1400])}</blockquote>\n\n"
+            f"<blockquote expandable>{html.escape(clip_middle(entry['content_summary'], 1400))}</blockquote>\n\n"
             f"{note}"
         )
         self._safe_edit(chat_id, message_id, old_html, reply_markup=follow_markup)
@@ -1704,7 +1989,8 @@ def _bootstrap_relay_bot(
                 LOG.error("Relay bot token invalid/rejected (%s); relay loop disabled", exc)
                 return False
             LOG.warning("Relay bootstrap failed (attempt %d, retrying in %.0fs): %s", attempt, delay, exc)
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        except Exception as exc:
+            # Anything else (dropped connection, non-JSON proxy answer) is worth retrying, not a dead bot.
             LOG.warning("Relay bootstrap failed (attempt %d, retrying in %.0fs): %s", attempt, delay, exc)
         _sleep_interruptibly(delay, stop_check, sleep_fn)
         delay = min(30.0, delay * 2.0)
@@ -1735,36 +2021,51 @@ def run_relay_loop(
         saved_offset = store.get_kv("relay_update_offset")
     offset: int | None = int(saved_offset) if saved_offset else None
 
-    with ThreadPoolExecutor(max_workers=2, thread_name_prefix=f"rly-{relay_service.owner_user_id}") as pool:
-        try:
-            while not stop_check():
-                try:
-                    updates = relay_tg.get_updates(
-                        offset=offset,
-                        timeout=poll_timeout,
-                        allowed_updates=["message", "edited_message", "callback_query"],
-                    )
-                    for upd in updates:
-                        if stop_check():
-                            break
-                        offset = int(upd["update_id"]) + 1
-                        store.set_kv(offset_key, str(offset))
-                        pool.submit(_safe_relay_dispatch, relay_service, upd)
-                except TelegramAPIError as exc:
-                    if exc.code in (401, 404):
-                        LOG.error("Relay bot token rejected during polling (%s); stopping relay loop", exc)
-                        break
-                    if exc.code == 409:
-                        LOG.warning("409 Conflict on relay getUpdates (old webhook/instance active?); backing off 5s")
-                        _sleep_interruptibly(5.0, stop_check, time.sleep)
-                    else:
-                        LOG.warning("Relay Telegram API error: %s", exc)
-                        _sleep_interruptibly(3.0, stop_check, time.sleep)
-                except Exception as exc:
-                    LOG.warning("Relay polling error: %s", exc)
-                    _sleep_interruptibly(3.0, stop_check, time.sleep)
-        finally:
-            relay_service.cancel_pending_bursts()
+    from main import poll_once
+
+    owner_id = relay_service.owner_user_id
+    # The owner's messages and buttons run in order on their own lane, never behind a stranger's review.
+    owner_lane = KeyedSerialExecutor(1, f"rly-own-{owner_id}")
+    peer_lane = KeyedSerialExecutor(4, f"rly-{owner_id}")
+
+    def _dispatch(upd: dict[str, Any]) -> None:
+        obj = upd.get("message") or upd.get("edited_message") or upd.get("callback_query") or {}
+        sender_id = (obj.get("from") or {}).get("id")
+        if sender_id == owner_id or "callback_query" in upd:
+            owner_lane.submit("owner", _safe_relay_dispatch, relay_service, upd)
+        else:
+            peer_lane.submit(sender_id, _safe_relay_dispatch, relay_service, upd)
+
+    try:
+        while not stop_check():
+            try:
+                offset = poll_once(
+                    relay_tg,
+                    store,
+                    offset_key,
+                    offset,
+                    _dispatch,
+                    stop_check=stop_check,
+                    timeout=poll_timeout,
+                    allowed_updates=["message", "edited_message", "callback_query"],
+                )
+            except TelegramAPIError as exc:
+                if exc.code in (401, 404):
+                    LOG.error("Relay bot token rejected during polling (%s); stopping relay loop", exc)
+                    break
+                if exc.code == 409:
+                    LOG.warning("409 Conflict on relay getUpdates (old webhook/instance active?); backing off 5s")
+                    _sleep_interruptibly(5.0, stop_check, time.sleep)
+                else:
+                    LOG.warning("Relay Telegram API error: %s", exc)
+                    _sleep_interruptibly(max(3.0, min(60.0, exc.retry_after or 0.0)), stop_check, time.sleep)
+            except Exception as exc:
+                LOG.warning("Relay polling error: %s", exc)
+                _sleep_interruptibly(3.0, stop_check, time.sleep)
+    finally:
+        peer_lane.shutdown()
+        relay_service.flush_pending_bursts()
+        owner_lane.shutdown()
 
     LOG.info("Relay loop stopped cleanly.")
 
@@ -1984,5 +2285,21 @@ class RelayManager:
             for entry in entries:
                 entry.stop_event.set()
         deadline = time.monotonic() + max(0.0, float(timeout))
+        # Deliver held messages first: the loops themselves may sit in a long poll for several seconds.
+        flushes = [
+            threading.Thread(
+                target=entry.service.flush_pending_bursts,
+                args=(max(1.0, float(timeout)),),
+                daemon=True,
+                name=f"rly-stop-{entry.bot_id}",
+            )
+            for entry in entries
+        ]
+        for flush in flushes:
+            flush.start()
+        for flush in flushes:
+            flush.join(timeout=max(1.0, deadline - time.monotonic()))
         for entry in entries:
             entry.thread.join(timeout=max(0.0, deadline - time.monotonic()))
+            if not entry.service.wait_idle(deadline - time.monotonic()):
+                LOG.warning("Relay bot %s still has reviews running at shutdown", entry.bot_id)

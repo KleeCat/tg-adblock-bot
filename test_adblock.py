@@ -3163,6 +3163,7 @@ class RelayBotTests(unittest.TestCase):
         deadline = time.monotonic() + 2.0
         while time.monotonic() < deadline and not self.store.list_recent_recycle(10001):
             time.sleep(0.02)
+        self.assertTrue(relay_burst.wait_idle(5.0))  # the card follows the record
 
         entries = self.store.list_recent_recycle(10001)
         self.assertEqual(len(entries), 1)
@@ -3259,6 +3260,7 @@ class RelayBotTests(unittest.TestCase):
         deadline = time.monotonic() + 2.0
         while time.monotonic() < deadline and not self.store.list_recent_recycle(10001):
             time.sleep(0.02)
+        self.assertTrue(relay_burst.wait_idle(5.0))  # the card follows the record
 
         self.assertEqual(self.clf.calls, 1)
         self.assertEqual(self.relay_tg.forwarded_messages, [])
@@ -3772,6 +3774,7 @@ class RelayBotTests(unittest.TestCase):
         deadline = time.monotonic() + 2.0
         while time.monotonic() < deadline and not self.store.list_recent_recycle(10001):
             time.sleep(0.02)
+        self.assertTrue(relay_burst.wait_idle(5.0))  # the card follows the record
 
         entries = self.store.list_recent_recycle(10001)
         self.assertEqual(len(entries), 1)

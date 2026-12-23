@@ -2,18 +2,54 @@
 from __future__ import annotations
 
 import json
+import logging
+import socket
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from typing import Any
 
+LOG = logging.getLogger("tg-adblock")
+
+# Longest total time one call may wait before repeating a request Telegram did not execute.
+DEFAULT_RETRY_WAIT_SEC = 10.0
+DELIVERY_RETRY_WAIT_SEC = 30.0
+CARD_RETRY_WAIT_SEC = 3.0  # cards are sent while reviews wait; longer flood limits are handled by the caller
+
 
 class TelegramAPIError(RuntimeError):
-    def __init__(self, method: str, code: int, description: str) -> None:
+    def __init__(self, method: str, code: int, description: str, retry_after: float | None = None) -> None:
         super().__init__(f"Telegram API {method} failed ({code}): {description}")
         self.method = method
         self.code = code
         self.description = description
+        self.retry_after = retry_after
+
+
+def _error_from_body(method: str, code: int, body: str) -> TelegramAPIError:
+    try:
+        parsed = json.loads(body)
+    except ValueError:
+        parsed = None
+    if not isinstance(parsed, dict):
+        return TelegramAPIError(method, code, body[:300])
+    retry_after: float | None = None
+    params = parsed.get("parameters")
+    if isinstance(params, dict) and isinstance(params.get("retry_after"), (int, float)):
+        retry_after = max(0.0, float(params["retry_after"]))
+    return TelegramAPIError(
+        method,
+        int(parsed.get("error_code") or code),
+        str(parsed.get("description") or body[:300]),
+        retry_after,
+    )
+
+
+def _never_reached_server(exc: BaseException) -> bool:
+    """True only for failures before a connection existed, so repeating cannot execute anything twice."""
+    reason = getattr(exc, "reason", None)
+    return isinstance(reason, (socket.gaierror, ConnectionRefusedError))
 
 
 class TelegramClient:
@@ -22,7 +58,36 @@ class TelegramClient:
         self.base_url = f"https://api.telegram.org/bot{self.token}"
         self.file_base_url = f"https://api.telegram.org/file/bot{self.token}"
 
-    def call(self, method: str, payload: dict[str, Any] | None = None, timeout: float = 15.0) -> Any:
+    def call(
+        self,
+        method: str,
+        payload: dict[str, Any] | None = None,
+        timeout: float = 15.0,
+        *,
+        retry_wait: float = DEFAULT_RETRY_WAIT_SEC,
+    ) -> Any:
+        """Call the Bot API. Flood limits (429) and failed connects are repeated within retry_wait seconds."""
+        waited = 0.0
+        connect_delay = 1.0
+        while True:
+            try:
+                return self._call_once(method, payload, timeout)
+            except TelegramAPIError as exc:
+                if exc.code != 429 or exc.retry_after is None:
+                    raise
+                delay = exc.retry_after + 0.2
+                if waited + delay > retry_wait:
+                    raise
+            except urllib.error.URLError as exc:
+                delay = connect_delay
+                if not _never_reached_server(exc) or waited + delay > retry_wait:
+                    raise
+                connect_delay *= 2.0
+            LOG.warning("Telegram API %s not executed; repeating in %.1fs", method, delay)
+            time.sleep(delay)
+            waited += delay
+
+    def _call_once(self, method: str, payload: dict[str, Any] | None, timeout: float) -> Any:
         url = f"{self.base_url}/{method}"
         body = json.dumps(payload or {}, ensure_ascii=False).encode("utf-8")
         req = urllib.request.Request(
@@ -36,27 +101,15 @@ class TelegramClient:
                 raw = resp.read().decode("utf-8")
         except urllib.error.HTTPError as exc:
             err_body = exc.read().decode("utf-8", errors="replace")
-            try:
-                parsed = json.loads(err_body)
-                raise TelegramAPIError(
-                    method,
-                    int(parsed.get("error_code", exc.code)),
-                    str(parsed.get("description", err_body)),
-                ) from exc
-            except json.JSONDecodeError:
-                raise TelegramAPIError(method, exc.code, err_body[:300]) from exc
+            raise _error_from_body(method, exc.code, err_body) from exc
 
         data = json.loads(raw)
-        if not data.get("ok"):
-            raise TelegramAPIError(
-                method,
-                int(data.get("error_code", 0)),
-                str(data.get("description", "unknown error")),
-            )
+        if not isinstance(data, dict) or not data.get("ok"):
+            raise _error_from_body(method, 0, raw)
         return data["result"]
 
     def get_me(self) -> dict[str, Any]:
-        return self.call("getMe", timeout=10.0)
+        return self.call("getMe", timeout=10.0, retry_wait=0.0)
 
     def delete_webhook(self) -> bool:
         return bool(self.call("deleteWebhook", {"drop_pending_updates": False}, timeout=10.0))
@@ -82,7 +135,8 @@ class TelegramClient:
                     timeout=10.0,
                 )
             )
-        except TelegramAPIError:
+        except Exception as exc:
+            LOG.warning("deleteMessage failed: %s", exc)
             return False
 
     def get_updates(
@@ -108,13 +162,13 @@ class TelegramClient:
         }
         if offset is not None:
             payload["offset"] = offset
-        return self.call("getUpdates", payload, timeout=timeout + 12.0)
+        return self.call("getUpdates", payload, timeout=timeout + 12.0, retry_wait=0.0)
 
     def get_business_connection(self, connection_id: str) -> dict[str, Any]:
         return self.call("getBusinessConnection", {"business_connection_id": connection_id}, timeout=10.0)
 
     def get_chat(self, chat_id: int) -> dict[str, Any]:
-        return self.call("getChat", {"chat_id": chat_id}, timeout=10.0)
+        return self.call("getChat", {"chat_id": chat_id}, timeout=10.0, retry_wait=3.0)
 
     def read_business_message(self, connection_id: str, chat_id: int, message_id: int) -> bool:
         return bool(
@@ -126,10 +180,12 @@ class TelegramClient:
                     "message_id": message_id,
                 },
                 timeout=10.0,
+                retry_wait=0.0,
             )
         )
 
     def delete_business_messages(self, connection_id: str, message_ids: list[int]) -> bool:
+        """Never repeats by itself: the caller has to check first that the owner has not decided otherwise."""
         clean_ids = sorted({int(mid) for mid in message_ids if mid})[:100]
         if not clean_ids:
             return False
@@ -141,6 +197,7 @@ class TelegramClient:
                     "message_ids": clean_ids,
                 },
                 timeout=10.0,
+                retry_wait=0.0,
             )
         )
 
@@ -162,7 +219,7 @@ class TelegramClient:
         }
         if reply_markup is not None:
             payload["reply_markup"] = reply_markup
-        return self.call("sendMessage", payload, timeout=12.0)
+        return self.call("sendMessage", payload, timeout=12.0, retry_wait=CARD_RETRY_WAIT_SEC)
 
     def forward_message(
         self,
@@ -181,6 +238,7 @@ class TelegramClient:
                 "disable_notification": disable_notification,
             },
             timeout=12.0,
+            retry_wait=DELIVERY_RETRY_WAIT_SEC,
         )
 
     def copy_message(
@@ -200,7 +258,7 @@ class TelegramClient:
         }
         if reply_markup is not None:
             payload["reply_markup"] = reply_markup
-        return self.call("copyMessage", payload, timeout=12.0)
+        return self.call("copyMessage", payload, timeout=12.0, retry_wait=DELIVERY_RETRY_WAIT_SEC)
 
     def set_message_reaction(self, chat_id: int, message_id: int, emoji: str = "👍") -> bool:
         try:
@@ -213,9 +271,10 @@ class TelegramClient:
                         "reaction": [{"type": "emoji", "emoji": emoji}],
                     },
                     timeout=10.0,
+                    retry_wait=0.0,
                 )
             )
-        except TelegramAPIError:
+        except Exception:
             return False
 
     def edit_message_text(
@@ -236,9 +295,10 @@ class TelegramClient:
         }
         if reply_markup is not None:
             payload["reply_markup"] = reply_markup
-        return self.call("editMessageText", payload, timeout=12.0)
+        return self.call("editMessageText", payload, timeout=12.0, retry_wait=CARD_RETRY_WAIT_SEC)
 
     def answer_callback_query(self, callback_query_id: str, text: str = "", show_alert: bool = False) -> bool:
+        # Only dismisses the button spinner. It must never abort the action the button already performed.
         try:
             return bool(
                 self.call(
@@ -249,12 +309,12 @@ class TelegramClient:
                         "show_alert": show_alert,
                     },
                     timeout=10.0,
+                    retry_wait=0.0,
                 )
             )
-        except TelegramAPIError as exc:
-            if "query is too old" in exc.description.lower() or "query id is invalid" in exc.description.lower():
-                return False
-            raise
+        except Exception as exc:
+            LOG.debug("answerCallbackQuery failed: %s", exc)
+            return False
 
     def download_file_bytes(self, file_id: str, max_bytes: int = 1_200_000) -> bytes | None:
         info = self.call("getFile", {"file_id": file_id}, timeout=10.0)
