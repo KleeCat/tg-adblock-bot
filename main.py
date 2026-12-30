@@ -230,6 +230,9 @@ class AdBlockService:
         self._last_busy_notified: dict[int, float] = {}
         self._unrecorded_incoming = RecentValues(2000)  # (connection, chat) -> date of a message not in the database
         self._ban_questions = RecentValues(2000)  # (owner, peer) -> status_rev of the ban last asked about
+        self._pending_service_msgs = RecentValues(2000)  # (owner, peer) -> (status_rev, [(msg_id, pinned_mid), ...])
+        self._recently_deleted_spam_ids = RecentValues(2000)  # (owner, peer) -> (status_rev, tuple[int, ...])
+        self._service_track_lock = threading.Lock()
         self._deferred_sends = 0
 
     @contextmanager
@@ -806,6 +809,10 @@ class AdBlockService:
         if not is_edited:
             self.store.note_incoming(owner_id, peer_id, _sent_at(msg))
         if is_service_message(msg):
+            if is_edited:
+                return
+            with self.review_locks.hold((owner_id, peer_id)):
+                self._handle_stranger_service_message(msg, cid, owner_id, peer_id, msg_id)
             return
         # One verdict at a time per peer, shared with the relay bots.
         with self.review_locks.hold((owner_id, peer_id)):
@@ -830,6 +837,7 @@ class AdBlockService:
             return False  # correcting an old message does not take back a later manual decision
         if peer["status"] != "trusted":
             self.store.set_peer_status(owner_id, peer_id, "trusted", "owner_replied")
+            self._clear_service_tracking(owner_id, peer_id)
             LOG.info("Auto-whitelisted peer %s (owner replied)", peer_id)
         return True
 
@@ -1106,6 +1114,7 @@ class AdBlockService:
         delete_it = verdict.verdict == "spam" and verdict.confidence >= self.spam_confidence
         auto_banned = False
         entry_id: int | None = None
+        orig_rev = status_rev
         if delete_it:
             auto_banned = self._is_auto_ban_enabled(owner_id)
             # Atomic: loses against any manual decision made since this review started. Archived before deleting,
@@ -1142,6 +1151,18 @@ class AdBlockService:
             if deleted_ok:
                 self.store.mark_recycle_deleted(entry_id, ids_to_delete)
                 self.store.remove_pending_msg_ids(owner_id, peer_id, ids_to_delete)
+                cur_peer = self.store.get_peer(owner_id, peer_id)
+                cur_rev = int(cur_peer["status_rev"])
+                self._remember_deleted_spam_ids(owner_id, peer_id, cur_rev, ids_to_delete)
+                self._cleanup_pending_service_messages(
+                    cid,
+                    owner_id,
+                    peer_id,
+                    orig_rev,
+                    cur_rev,
+                    ids_to_delete,
+                    still_valid=_still_valid,
+                )
             elif self._is_outreach(owner_id, peer_id):
                 # A scheduled message went out during the deletion: nobody decided, so tell the owner.
                 self._notify_suspicious_card(
@@ -1165,6 +1186,151 @@ class AdBlockService:
             entry["reason"] = verdict.reason_zh
             entry_id = self.store.add_recycle_entry(owner_id, peer_id=peer_id, verdict="suspicious", **entry)
             self._notify_suspicious_card(owner_chat_id, entry_id, verdict, signals, content_log)
+
+    @staticmethod
+    def _extract_pinned_target(msg: dict[str, Any]) -> tuple[int, bool]:
+        pinned = msg.get("pinned_message")
+        if not isinstance(pinned, dict):
+            return 0, False
+        return int(pinned.get("message_id") or 0), int(pinned.get("date") or 0) > 0
+
+    def _clear_service_tracking(self, owner_id: int, peer_id: int) -> None:
+        key = (owner_id, peer_id)
+        with self._service_track_lock:
+            self._pending_service_msgs.forget(key)
+            self._recently_deleted_spam_ids.forget(key)
+
+    def _record_pending_service_msg(
+        self, owner_id: int, peer_id: int, status_rev: int, msg_id: int, pinned_mid: int
+    ) -> None:
+        if not msg_id:
+            return
+        key = (owner_id, peer_id)
+        with self._service_track_lock:
+            rec = self._pending_service_msgs.get(key)
+            items: list[tuple[int, int]] = list(rec[1]) if rec and rec[0] == status_rev else []
+            items = [(mid, pmid) for mid, pmid in items if mid != msg_id]
+            items.append((int(msg_id), int(pinned_mid)))
+            self._pending_service_msgs.remember(key, (int(status_rev), items[-10:]))
+
+    def _remember_deleted_spam_ids(
+        self, owner_id: int, peer_id: int, status_rev: int, msg_ids: list[int]
+    ) -> None:
+        clean = [int(mid) for mid in msg_ids if mid]
+        if not clean:
+            return
+        key = (owner_id, peer_id)
+        with self._service_track_lock:
+            rec = self._recently_deleted_spam_ids.get(key)
+            existing: list[int] = list(rec[1]) if rec and rec[0] == status_rev else []
+            for mid in clean:
+                if mid not in existing:
+                    existing.append(mid)
+            self._recently_deleted_spam_ids.remember(key, (int(status_rev), tuple(existing[-20:])))
+
+    def _is_recently_deleted_spam(
+        self, owner_id: int, peer_id: int, status_rev: int, pinned_mid: int
+    ) -> bool:
+        if not pinned_mid:
+            return False
+        with self._service_track_lock:
+            rec = self._recently_deleted_spam_ids.get((owner_id, peer_id))
+        return bool(rec and rec[0] == status_rev and int(pinned_mid) in rec[1])
+
+    def _try_unpin_business_message(self, connection_id: str, peer_id: int, message_id: int) -> bool:
+        unpin_fn = getattr(self.tg, "unpin_chat_message", None)
+        if not callable(unpin_fn) or message_id <= 0:
+            return False
+        try:
+            return bool(unpin_fn(peer_id, message_id, business_connection_id=connection_id))
+        except Exception as exc:
+            LOG.debug("unpinChatMessage failed for peer %s msg %s: %s", peer_id, message_id, exc)
+            return False
+
+    def _handle_stranger_service_message(
+        self,
+        msg: dict[str, Any],
+        cid: str,
+        owner_id: int,
+        peer_id: int,
+        msg_id: int,
+    ) -> None:
+        peer = self.store.get_peer(owner_id, peer_id)
+        if peer["status"] == "trusted":
+            return
+        status_rev = int(peer["status_rev"])
+        pinned_mid, pinned_accessible = self._extract_pinned_target(msg)
+        if peer["status"] == "blocked":
+            if (
+                pinned_mid
+                and pinned_accessible
+                and not self._is_recently_deleted_spam(owner_id, peer_id, status_rev, pinned_mid)
+            ):
+                self._try_unpin_business_message(cid, peer_id, pinned_mid)
+            if msg_id:
+                if self._try_read_and_delete(
+                    cid, peer_id, [msg_id], still_valid=lambda: self._is_blocked(owner_id, peer_id)
+                ):
+                    LOG.info("Deleted service message %s from blacklisted peer %s", msg_id, peer_id)
+                else:
+                    LOG.warning("Could not delete service message %s from blacklisted peer %s", msg_id, peer_id)
+            return
+
+        # Unknown peer: never review or touch incoming_count/recent_context/pending_msg_ids.
+        if (
+            msg_id
+            and pinned_mid
+            and peer["trust_reason"] != "owner_outreach"
+            and self._is_recently_deleted_spam(owner_id, peer_id, status_rev, pinned_mid)
+        ):
+            def _still_same_unknown() -> bool:
+                now_peer = self.store.get_peer(owner_id, peer_id)
+                return (
+                    now_peer["status"] == "unknown"
+                    and int(now_peer["status_rev"]) == status_rev
+                    and now_peer["trust_reason"] != "owner_outreach"
+                )
+
+            if self._try_read_and_delete(cid, peer_id, [msg_id], still_valid=_still_same_unknown):
+                LOG.info("Deleted pinned service message %s for recently deleted spam of peer %s", msg_id, peer_id)
+            return
+        if msg_id:
+            self._record_pending_service_msg(
+                owner_id, peer_id, status_rev, msg_id, pinned_mid if pinned_accessible else 0
+            )
+
+    def _cleanup_pending_service_messages(
+        self,
+        cid: str,
+        owner_id: int,
+        peer_id: int,
+        orig_rev: int,
+        new_rev: int,
+        deleted_spam_ids: list[int],
+        *,
+        still_valid: Callable[[], bool],
+    ) -> None:
+        key = (owner_id, peer_id)
+        with self._service_track_lock:
+            rec = self._pending_service_msgs.get(key)
+            if rec is not None:
+                self._pending_service_msgs.forget(key)
+        if not rec:
+            return
+        rec_rev, items = rec
+        if rec_rev not in (orig_rev, new_rev) or not still_valid():
+            return
+        deleted_set = {int(mid) for mid in deleted_spam_ids if mid}
+        for _svc_mid, pinned_mid in items:
+            if pinned_mid > 0 and pinned_mid not in deleted_set and still_valid():
+                self._try_unpin_business_message(cid, peer_id, pinned_mid)
+        svc_ids = sorted({int(svc_mid) for svc_mid, _ in items if svc_mid and int(svc_mid) not in deleted_set})
+        if not svc_ids:
+            return
+        try:
+            self._try_read_and_delete(cid, peer_id, svc_ids, still_valid=still_valid)
+        except Exception as exc:
+            LOG.warning("Best-effort service message cleanup failed for peer %s: %s", peer_id, exc)
 
     def _archive_silent_delete(self, owner_id: int, peer_id: int, msg: dict[str, Any]) -> None:
         """The automatic ban may be a mistake, so keep what is deleted because of it. Never blocks the deletion."""

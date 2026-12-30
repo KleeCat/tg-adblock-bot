@@ -35,6 +35,8 @@ HARD_BLACK_TERMS = (
     "同城约炮", "同城修车", "外围上门", "楼凤", "裸聊", "看片群", "幼女", "萝莉资源",
     "日结兼职", "抖音点赞日结", "刷单返利", "博彩", "百家乐", "包赢计划", "狗推",
     "强拉协议", "群发拉人", "tg群发", "飞机群发", "银行卡四件套", "黑卡cvv",
+    "注册就送", "注册即送", "送彩金", "领彩金", "撸彩金", "特邀彩金", "试玩金",
+    "卷死同行", "pg电子", "电子爆分", "首存送", "充多少送多少",
 )
 
 
@@ -163,7 +165,7 @@ SYSTEM_PROMPT = """你是 Telegram 个人账号「聊天自动化（Business Mod
 
 必须判定为 "spam"（高置信度 >= 0.85）的典型场景：
 1. 灰产/黑产/金融引流：跑分、洗钱/洗米、U商拉客、承兑车队、高仿假U、盗U授权链接、代开低价会员（指陌生人主动向号主兜售推销）、轰炸/查档/社工库、群发拉人。
-2. 色情/博彩/违禁引流：招嫖/修车/茶艺/外围、色情看片频道/机器人引流、裸聊敲诈、网络赌博/百家乐/体育盘/带单返水。
+2. 色情/博彩/违禁引流：招嫖/修车/茶艺/外围、色情看片频道/机器人引流、裸聊敲诈、网络赌博/百家乐/体育盘/带单返水、特邀注册送U/彩金/试玩金/卷死同行等博彩拉客话术。
 3. 昵称/简介挂广告的引流号（仅限空壳打招呼或主动推销）：当陌生人发送者的昵称（sender_name）或个人简介（sender_bio）明确挂着商业卖货/代充/官Key/发卡/招代理/群发/引流/福利群/广告频道/灰产/色情/博彩/加密币承兑（如 UPAY USDT + 链接）或空格拆字营销，且对方发来的只是空壳打招呼（“你好/在吗/hi/表情/贴纸/空消息”）或向号主推销拉客时，必须直接以高置信度（>= 0.90）判定为 "spam"（category 填 "profile_bio_spam" 或 "promo_ad"）。注意：若对方正文是在向号主求购/询价/谈具体业务，不属于此条，请按下方 "ham" 规则放行。
 4. 诈骗与钓鱼：伪装 Telegram 官方安全中心/冻结通知骗点击链接或验证码、网赚刷单日结兼职、虚假空投领币海报/二维码图片、谐音字/拆字/异体字/Emoji拼字推广、从营销频道直接转发的广告软文。
 5. 核对清单/自定义表情拼字/联系人名片/投票/文件引流（高频绕过手段）：陌生人冷启动发送或转发核对清单（checklist）、联系人名片（contact）、投票（poll）、地点卡片（venue）或文件，若清单标题/任务项、名片昵称/电话备注/vCard、投票标题选项、文件名或引用内容里包含商品批发零售、实卡/SIM/eSIM、官Key/低价账号/代开/灰产/色情/博彩、交流群、主页引流或 @xxx_bot 购买入口，或者使用大量自定义表情（custom_emoji_count 较高，用于在 Telegram 中拼字/红色高亮文字绕过纯文本过滤，文本里常表现为占位 emoji），一律以高置信度（>= 0.92）判定为 "spam"（category 填 "promo_ad"），绝不能因看不到拼字内容而当成空消息放行。
@@ -957,6 +959,49 @@ def _is_greeting_or_icebreaker(signals: dict[str, Any]) -> bool:
     return False
 
 
+_GAMBLING_COMPACT_STRIP_RE = re.compile(
+    r"[\s·•・._|/\\,，。！？!?：:；;【】\[\]()（）「」『』<>《》\"'`]+"
+)
+_GAMBLING_BONUS_AMOUNT_RE = re.compile(
+    r"(?:注册[就即]?送|开户[就即]?送|首[存充][就即]?送|(?:新人|新用户|老用户)[就即]?送"
+    r"|(?:马上|立即|免费|扫码|联系专员|加专员|找专员)?领(?:取)?)"
+    r"\d+(?:[-~～至]\d+)?(?:u+|usdt|元|块|彩金|试玩金|体验金|红包|筹码)|(?:充|存)\d+送\d+",
+    re.IGNORECASE,
+)
+_GAMBLING_BONUS_PHRASE_RE = re.compile(
+    r"注册[就即]送|注册送彩金|送彩金|领彩金|撸彩金|特邀彩金|试玩金|体验金|充多少送多少|首存送|首充送",
+    re.IGNORECASE,
+)
+_GAMBLING_INVITE_CUE_RE = re.compile(r"特邀")
+_GAMBLING_AGENT_CUE_RE = re.compile(r"联系专员|专属专员|找专员|加专员|专员领取|对接专员|联系客服领")
+_GAMBLING_NOCOND_CUE_RE = re.compile(
+    r"不要白不要|无需任何条件|无任何条件|无门槛领|零门槛领|大额秒出款|包出款|提现有保障"
+)
+_GAMBLING_RIVAL_CUE_RE = re.compile(r"卷死同行|碾压同行|吊打同行|同行不敢比|全网最高返水|返水拉满")
+
+
+def _match_gambling_invite_bait(message_text: str, *, has_link_or_contact: bool) -> list[str]:
+    norm = _INVISIBLE_RE.sub("", unicodedata.normalize("NFKC", message_text or "")).lower()
+    compact = _GAMBLING_COMPACT_STRIP_RE.sub("", norm)
+    if not compact:
+        return []
+    bonus_hit = bool(_GAMBLING_BONUS_AMOUNT_RE.search(compact) or _GAMBLING_BONUS_PHRASE_RE.search(compact))
+    other_cues: list[str] = []
+    if _GAMBLING_INVITE_CUE_RE.search(compact):
+        other_cues.append("特邀")
+    if _GAMBLING_AGENT_CUE_RE.search(compact):
+        other_cues.append("联系专员")
+    if _GAMBLING_NOCOND_CUE_RE.search(compact):
+        other_cues.append("无条件领福利")
+    if _GAMBLING_RIVAL_CUE_RE.search(compact):
+        other_cues.append("卷死同行")
+    if (bonus_hit and (len(other_cues) >= 1 or has_link_or_contact)) or (
+        len(other_cues) >= 2 and ("注册" in compact or has_link_or_contact or "卷死同行" in other_cues)
+    ):
+        return (["注册送福利"] if bonus_hit else []) + other_cues
+    return []
+
+
 def fast_rule_check(
     signals: dict[str, Any],
     prior_context: list[str],
@@ -998,6 +1043,21 @@ def fast_rule_check(
             confidence=0.96,
             category="profile_bio_spam",
             reason_zh=f"陌生人昵称命中高危灰产/违禁特征（{'/'.join(name_hard_black[:2])}）",
+            used_llm=False,
+        )
+
+    # 2.1. Multi-cue gambling / invite bonus bait in sender's own text (never reference_text)
+    # Checked before generic HARD_BLACK_TERMS so these messages are categorized as porn_gambling.
+    bait_tags = _match_gambling_invite_bait(
+        f"{text}\n{extra_text}",
+        has_link_or_contact=msg_has_link_or_handle or bool(signals.get("contact_info")),
+    )
+    if bait_tags:
+        return Verdict(
+            verdict="spam",
+            confidence=0.96,
+            category="porn_gambling",
+            reason_zh=f"命中博彩/特邀注册送福利拉客特征（{'/'.join(bait_tags[:3])}）",
             used_llm=False,
         )
 

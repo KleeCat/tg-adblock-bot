@@ -786,6 +786,89 @@ class ArchiveAndTrustTests(Base):
         self.svc.handle_business_message(msg)
         self.assertEqual((self.clf.calls, self.tg.deleted_batches), (0, []))
 
+    def test_blocked_peer_pinned_service_message_is_deleted_and_unpinned(self) -> None:
+        self.clf.verdict = SPAM
+        self.svc.handle_business_message(self.biz(720, 1, "需要判定"))
+        self.assertEqual(self.status(720), "blocked")
+        self.assertEqual(self.clf.calls, 1)
+        self.assertEqual(self.tg.deleted_batches, [("bc_1", [1])])
+
+        # (a) Pinning an already-deleted spam message (date=0): delete service msg without redundant unpin
+        pin_deleted = self.biz(720, 2, "", pinned_message={"message_id": 1, "date": 0})
+        del pin_deleted["text"]
+        self.svc.handle_business_message(pin_deleted)
+        self.assertEqual(self.tg.deleted_batches[-1], ("bc_1", [2]))
+        self.assertEqual(self.tg.unpinned_messages, [])
+        self.assertEqual(self.clf.calls, 1)
+
+        # (b) Pinning a surviving message (e.g. owner auto-greeting, date>0): unpin AND delete service msg
+        pin_live = self.biz(720, 3, "", pinned_message={"message_id": 99, "date": 1700000000})
+        del pin_live["text"]
+        self.svc.handle_business_message(pin_live)
+        self.assertEqual(self.tg.unpinned_messages, [("bc_1", 720, 99)])
+        self.assertEqual(self.tg.deleted_batches[-1], ("bc_1", [3]))
+        self.assertEqual(self.clf.calls, 1)
+
+    def test_cold_start_service_message_is_cleaned_up_only_when_burst_is_spam(self) -> None:
+        # Peer 721: greeting + pin surviving message -> later spam triggers separate service cleanup + unpin
+        self.svc.handle_business_message(self.biz(721, 1, "你好"))
+        pin_721 = self.biz(721, 2, "", pinned_message={"message_id": 50, "date": 1700000000})
+        del pin_721["text"]
+        self.svc.handle_business_message(pin_721)
+        self.assertEqual((self.clf.calls, self.tg.deleted_batches), (0, []))
+        self.assertEqual(self.store.get_peer(OWNER, 721)["incoming_count"], 1)
+
+        self.clf.verdict = SPAM
+        self.svc.handle_business_message(self.biz(721, 3, "需要判定"))
+        self.assertEqual(self.tg.deleted_batches, [("bc_1", [1, 3]), ("bc_1", [2])])
+        self.assertEqual(self.tg.unpinned_messages, [("bc_1", 721, 50)])
+
+        # Peer 722: greeting + pin -> owner replies (trusted) -> nothing deleted/unpinned, later pins untouched
+        self.tg.deleted_batches.clear()
+        self.tg.unpinned_messages.clear()
+        self.svc.handle_business_message(self.biz(722, 1, "你好"))
+        pin_722 = self.biz(722, 2, "", pinned_message={"message_id": 60, "date": 1700000000})
+        del pin_722["text"]
+        self.svc.handle_business_message(pin_722)
+        self.svc.handle_business_message(self.biz(722, 3, "在的", sender=OWNER))
+        self.assertEqual(self.status(722), "trusted")
+        pin_722_after = self.biz(722, 4, "", pinned_message={"message_id": 61, "date": 1700000001})
+        del pin_722_after["text"]
+        self.svc.handle_business_message(pin_722_after)
+        self.assertEqual((self.tg.deleted_batches, self.tg.unpinned_messages), ([], []))
+
+    def test_auto_ban_off_still_deletes_pin_of_recently_deleted_spam(self) -> None:
+        self.svc._set_auto_ban_enabled(OWNER, False)
+        self.clf.verdict = SPAM
+        self.svc.handle_business_message(self.biz(723, 1, "需要判定"))
+        self.assertEqual(self.status(723), "unknown")
+        self.assertEqual(self.tg.deleted_batches, [("bc_1", [1])])
+
+        pin_deleted = self.biz(723, 2, "", pinned_message={"message_id": 1, "date": 0})
+        del pin_deleted["text"]
+        self.svc.handle_business_message(pin_deleted)
+        self.assertEqual(self.tg.deleted_batches, [("bc_1", [1]), ("bc_1", [2])])
+        self.assertEqual(self.tg.unpinned_messages, [])
+
+    def test_service_cleanup_failure_does_not_affect_primary_spam_deletion(self) -> None:
+        self.svc.handle_business_message(self.biz(724, 1, "你好"))
+        pin_724 = self.biz(724, 2, "", pinned_message={"message_id": 70, "date": 1700000000})
+        del pin_724["text"]
+        self.svc.handle_business_message(pin_724)
+
+        orig_del = self.tg.delete_business_messages
+
+        def fail_service_only(cid: str, mids: list[int]) -> bool:
+            if mids == [2]:
+                raise TelegramAPIError("deleteBusinessMessages", 400, "MESSAGE_CANT_BE_DELETED")
+            return orig_del(cid, mids)
+
+        self.tg.delete_business_messages = fail_service_only  # type: ignore[method-assign]
+        self.clf.verdict = SPAM
+        self.svc.handle_business_message(self.biz(724, 3, "需要判定"))
+        self.assertEqual(self.tg.deleted_batches, [("bc_1", [1, 3])])
+        self.assertEqual(self.store.list_recent_recycle(OWNER)[0]["deleted"], 1)
+
     def test_key_alert_works_right_after_boot_and_after_a_failed_send(self) -> None:
         clock = [120.0]
         with patch("main.time.monotonic", side_effect=lambda: clock[0]):

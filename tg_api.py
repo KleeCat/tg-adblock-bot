@@ -201,6 +201,23 @@ class TelegramClient:
             )
         )
 
+    def unpin_chat_message(
+        self,
+        chat_id: int,
+        message_id: int,
+        *,
+        business_connection_id: str | None = None,
+    ) -> bool:
+        if not chat_id or not message_id:
+            return False
+        payload: dict[str, Any] = {
+            "chat_id": int(chat_id),
+            "message_id": int(message_id),
+        }
+        if business_connection_id:
+            payload["business_connection_id"] = str(business_connection_id)
+        return bool(self.call("unpinChatMessage", payload, timeout=10.0, retry_wait=0.0))
+
     def send_message(
         self,
         chat_id: int,

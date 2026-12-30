@@ -35,6 +35,7 @@ from tg_api import TelegramAPIError
 class FakeTG:
     def __init__(self) -> None:
         self.deleted_batches: list[tuple[str, list[int]]] = []
+        self.unpinned_messages: list[tuple[str | None, int, int]] = []
         self.deleted_bot_messages: list[tuple[int, int]] = []
         self.read_calls: list[tuple[str, int, int]] = []
         self.sent_messages: list[dict[str, Any]] = []
@@ -59,6 +60,16 @@ class FakeTG:
 
     def delete_business_messages(self, cid: str, message_ids: list[int]) -> bool:
         self.deleted_batches.append((cid, list(message_ids)))
+        return True
+
+    def unpin_chat_message(
+        self,
+        chat_id: int,
+        message_id: int,
+        *,
+        business_connection_id: str | None = None,
+    ) -> bool:
+        self.unpinned_messages.append((business_connection_id, chat_id, message_id))
         return True
 
     def send_message(self, chat_id: int, text: str, **kwargs: Any) -> dict[str, Any]:
@@ -2524,6 +2535,59 @@ class AdBlockTests(unittest.TestCase):
         assert v_ad is not None
         self.assertEqual(v_ad.verdict, "spam")
         self.assertFalse(v_ad.used_llm)
+
+    def test_gambling_invite_bait_fast_rule_and_false_positive_guards(self) -> None:
+        spam_msgs = [
+            {
+                "from": {"id": 96201, "first_name": "Alex"},
+                "text": "收到特邀了吗兄弟 联系专员 注册就送38-88u 卷死同行 不要白不要 无需任何条件",
+            },
+            {
+                "from": {"id": 96202, "first_name": "Alex"},
+                "photo": [{"file_id": "ph_bait_1", "width": 100, "height": 100}],
+                "caption": "收到特邀了吗兄弟 联系专员 注册就送38-88u 卷死同行 不要白不要 无需任何条件",
+            },
+            {
+                "from": {"id": 96203, "first_name": "Bob"},
+                "text": "特 邀 兄 弟 注 册 就 送 58uu 卷 死 同 行",
+            },
+            {
+                "from": {"id": 96204, "first_name": "Carl"},
+                "text": "元旦特邀 | 马上领取68U | https://t.me/examplebot",
+            },
+            {
+                "from": {"id": 96205, "first_name": "Dan"},
+                "text": "特邀兄弟注册领福利，联系专员",
+            },
+        ]
+        for msg in spam_msgs:
+            with self.subTest(peer=msg["from"]["id"]):
+                sig = extract_signals(msg)
+                verdict = fast_rule_check(sig, [])
+                self.assertIsNotNone(verdict)
+                assert verdict is not None
+                self.assertEqual(verdict.verdict, "spam")
+                self.assertEqual(verdict.category, "porn_gambling")
+                self.assertFalse(verdict.used_llm)
+
+        benign_msgs = [
+            {"from": {"id": 96206, "first_name": "PeerA"}, "text": "我也是同行，看到你的特邀帖子想问怎么注册"},
+            {"from": {"id": 96207, "first_name": "PeerB"}, "text": "大佬，请问特邀注册还有名额吗？"},
+            {"from": {"id": 96208, "first_name": "PeerC"}, "text": "刚看到别人说某平台注册就送一个月，你这里奈飞怎么买？"},
+            {
+                "from": {"id": 96209, "first_name": "Friend"},
+                "text": "这种能拦截吗",
+                "reply_to_message": {
+                    "message_id": 1,
+                    "from": {"id": 99999, "first_name": "Spam"},
+                    "text": "特邀 注册就送38-88u 卷死同行",
+                },
+            },
+        ]
+        for msg in benign_msgs:
+            with self.subTest(benign=msg["from"]["id"]):
+                sig = extract_signals(msg)
+                self.assertIsNone(fast_rule_check(sig, []))
 
     def test_image_mime_detection_webp_normalization_and_vision_fallback(self) -> None:
         from PIL import Image
