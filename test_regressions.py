@@ -1186,6 +1186,24 @@ class ClassifierTests(unittest.TestCase):
         self.assertEqual(Clf("https://api.example.invalid/v1", "sk-fixture", "gpt-5-x").classify(self.sig, []).verdict, "ham")
         self.assertEqual(budgets, [2048, 4096])
 
+    def test_default_token_budgets_leave_headroom_for_reasoning_endpoints(self) -> None:
+        for model_id in ("gemma-4-26b-a4b-it", "deepseek-v4.1-flash-1017"):
+            clf = OpenAIClassifier("https://api.example.invalid/v1", "sk-fixture", model_id, "")
+            self.assertEqual(clf._probe_max_tokens(), 128)
+            self.assertEqual(clf._classify_max_tokens(), 1536)
+        self.assertEqual(
+            OpenAIClassifier("https://api.example.invalid/v1", "sk-fixture", "gemma-4-26b-a4b-it", "low")._classify_max_tokens(),
+            1536,
+        )
+        self.assertEqual(
+            OpenAIClassifier("https://api.example.invalid/v1", "sk-fixture", "gemma-4-26b-a4b-it", "medium")._classify_max_tokens(),
+            2048,
+        )
+        self.assertEqual(
+            OpenAIClassifier("https://api.example.invalid/v1", "sk-fixture", "gemma-4-26b-a4b-it", "high")._classify_max_tokens(),
+            4096,
+        )
+
     def test_format_errors_do_not_discard_the_second_picture(self) -> None:
         png = b"\x89PNG\r\n\x1a\n" + b"0" * 20
         self.sig.update(extra_images=[png, png], image_from_reference=[False, True, False])

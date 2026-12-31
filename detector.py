@@ -1789,9 +1789,7 @@ class OpenAIClassifier:
             return 512
         if self.reasoning_effort == "medium":
             return 256
-        if self.reasoning_effort == "low":
-            return 128
-        return 32 if self._is_reasoning_model() else 16
+        return 128
 
     def _classify_max_tokens(self) -> int:
         if self.reasoning_effort in ("high", "xhigh"):
@@ -1802,7 +1800,7 @@ class OpenAIClassifier:
             return 1536
         if self._is_reasoning_model() and self.reasoning_effort != "none":
             return 2048  # hidden reasoning counts against this cap
-        return 512
+        return 1536
 
     def _classify_timeout(self) -> float:
         if self.reasoning_effort in ("high", "xhigh"):
